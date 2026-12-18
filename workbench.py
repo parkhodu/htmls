@@ -1,5 +1,6 @@
 """Review task-scoped source updates without executing uploaded code."""
 import base64
+import codecs
 import difflib
 import hashlib
 import hmac
@@ -8,11 +9,12 @@ import json
 import re
 import zipfile
 from pathlib import PurePosixPath
+from typing import NamedTuple
 
 from pages import h, hidden, layout
-from storage import SOURCE_TYPES, ensure_folder, safe_name, text, upload
+from storage import LIMIT, SOURCE_TYPES, ensure_folder, safe_name, text, upload
 
-MAX = 4 * 1024 * 1024
+PART_SIZE = 4 * 1024 * 1024
 
 
 def path_of(raw):
@@ -22,24 +24,74 @@ def path_of(raw):
     return name
 
 
+def patch_path(value):
+    if value.startswith('"') and value.endswith('"'):
+        # Git quotes UTF-8 path bytes as octal escapes by default.
+        return codecs.escape_decode(value[1:-1].encode())[0].decode()
+    return value
+
+
+class Patch(NamedTuple):
+    source: str
+    target: str
+    hunks: list
+
+
+def empty_patch(header, mode, index):
+    # Git omits both file headers and hunks for empty blobs.
+    match = re.fullmatch(r"index ([0-9a-f]{4,64})\.\.([0-9a-f]{4,64})",index)
+    if not match:
+        return None
+    added = mode.startswith("new file mode ")
+    zero, blob = match.groups() if added else match.groups()[::-1]
+    if zero.strip("0") or not any(hashlib.new(algo,b"blob 0\x00").hexdigest().startswith(blob)
+                              for algo in ("sha1","sha256")):
+        return None
+    paths = re.fullmatch(r'diff --git (a/.+) (b/.+)',header) or re.fullmatch(r'diff --git (".+") (".+")',header)
+    if not paths:
+        return None
+    left,right = map(patch_path, paths.groups())
+    if not left.startswith("a/") or right != "b/" + left[2:]:
+        return None
+    name = path_of(left[2:])
+    return ("",name) if added else (name,"")
+
+
 def patches(patch):
+    if patch.count("\n") > 500000:
+        raise ValueError("패치를 50만 행 이내로 나눠 주세요.")
     lines = patch.replace("\r\n","\n").split("\n")
     if lines and not lines[-1]:
         lines.pop()
     i, result = 0, {}
     while i < len(lines):
-        if lines[i].startswith(("diff --git ", "index ")):
+        rename = empty = None
+        if lines[i].startswith("diff --git "):
+            if i+2<len(lines) and lines[i+1].startswith(("new file mode 100","deleted file mode 100")):
+                empty = empty_patch(*lines[i:i+3])
             i += 1
-            continue
-        if not lines[i].startswith("--- ") or i+1 >= len(lines) or not lines[i+1].startswith("+++ "):
+            while i < len(lines) and lines[i].startswith(("index ", "new file mode 100", "deleted file mode 100", "similarity index ")):
+                i += 1
+            if i+1 < len(lines) and lines[i].startswith("rename from ") and lines[i+1].startswith("rename to "):
+                rename = (path_of(patch_path(lines[i][12:])), path_of(patch_path(lines[i+1][10:])))
+                i += 2
+                if i < len(lines) and lines[i].startswith("index "):
+                    i += 1
+        if i+1 < len(lines) and lines[i].startswith("--- ") and lines[i+1].startswith("+++ "):
+            left, right = [patch_path(line[4:].split("\t")[0]) for line in lines[i:i+2]]
+            if (left.startswith("a/") or left == "/dev/null") and (right.startswith("b/") or right == "/dev/null"):
+                left, right = left.removeprefix("a/"), right.removeprefix("b/")
+            left, right = ["" if path == "/dev/null" else path_of(path) for path in (left,right)]
+            if rename and rename != (left,right):
+                raise ValueError("이름 변경 경로가 DIFF와 다릅니다.")
+            i += 2
+        elif rename or empty:
+            left, right = rename or empty
+        else:
             raise ValueError("일반 unified diff 형식의 파일 헤더가 필요합니다.")
-        left, right = [line[4:].split("\t")[0] for line in lines[i:i+2]]
-        if left.startswith("a/") and right.startswith("b/"):
-            left, right = left[2:], right[2:]
-        name = path_of(left)
-        if name != right or name in result:
-            raise ValueError("기존 파일의 수정만 지원합니다. 추가·삭제·이름 변경·중복 경로를 확인하세요.")
-        i += 2
+        name = left or right
+        if not name or name in result:
+            raise ValueError("DIFF 경로가 없거나 중복됩니다.")
         hunks = []
         while i < len(lines) and lines[i].startswith("@@ "):
             m = re.fullmatch(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@.*",lines[i])
@@ -63,15 +115,15 @@ def patches(patch):
             if len(before)!=old or len(after)!=new:
                 raise ValueError("DIFF 줄 수가 일치하지 않습니다.")
             hunks.append((start-int(old>0), target-int(new>0), before, after))
-        if not hunks:
+        if not hunks and not (rename or empty):
             raise ValueError("적용할 DIFF 본문이 없습니다.")
-        result[name] = hunks
+        result[name] = Patch(left,right,hunks)
     return result
 
 
-def apply_patch(source, hunks):
+def apply_patch(source, patch):
     lines, output, cursor = source.splitlines(True), [], 0
-    for pos, target, before, after in hunks:
+    for pos, target, before, after in patch.hunks:
         if pos<cursor or pos>len(lines) or lines[pos:pos+len(before)]!=before:
             raise ValueError(f"{pos+1}행의 원문이 다릅니다. 적용할 기준 파일을 확인하세요.")
         output.extend(lines[cursor:pos])
@@ -85,12 +137,15 @@ def apply_patch(source, hunks):
 def imported(raw, originals, tid):
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         items = z.infolist()
-        if len(items)>1100 or sum(x.file_size for x in items)>MAX*4 or len(set(z.namelist()))!=len(items):
+        if (len(items)>1100 or sum(x.file_size for x in items)>LIMIT*3 or len(set(z.namelist()))!=len(items)
+                or sum(x.file_size for x in items if x.filename.startswith("source/"))>LIMIT):
             raise ValueError("ZIP 크기 또는 중복 파일을 확인하세요.")
         manifest = json.loads(z.read("manifest.json"))
         if manifest["task"]!=tid:
             raise ValueError("다른 작업의 ZIP입니다.")
         changes = {}
+        if len(manifest["files"])!=len(originals) or len({r["path"] for r in manifest["files"]})!=len(originals):
+            raise ValueError("반입 목록과 파일이 일치하지 않습니다.")
         for row in manifest["files"]:
             name = path_of(row["path"])
             if name in changes or name not in originals or hashlib.sha256(originals[name]).hexdigest()!=row["sha256"]:
@@ -100,8 +155,6 @@ def imported(raw, originals, tid):
                 changes[name] = value
         if {x.filename[7:] for x in items if x.filename.startswith("source/") and not x.is_dir()} != set(originals):
             raise ValueError("반입 ZIP의 source 경로 구성을 유지하세요.")
-        if len(manifest["files"])!=len(originals) or len({r["path"] for r in manifest["files"]})!=len(originals):
-            raise ValueError("반입 목록과 파일이 일치하지 않습니다.")
         return changes
 
 
@@ -116,10 +169,26 @@ def decode_source(data):
     return source, codec
 
 
+# Skip comments, strings, chars and text blocks before matching declarations.
+JAVA_LITERAL = (r'//[^\r\n]*|/\*.*?(?:\*/|\Z)|"""(?:\\.|[^"\\]|"(?!""))*?(?:"""|\Z)|'
+                r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+
+
+def java_packages(source, package, replacement):
+    code = re.sub(JAVA_LITERAL,lambda m: " "*len(m[0]),source,flags=re.S)
+    decl = r"(?<![\w$])(?:package|import(?:\s+static)?)\s+(" + re.escape(package) + r")(?=[.\s;])"
+    chunks, start = [], 0
+    for match in re.finditer(decl,code):
+        chunks.extend((source[start:match.start(1)],replacement))
+        start = match.end(1)
+    chunks.append(source[start:])
+    return "".join(chunks)
+
+
 def transform(con, task, fields, raw):
     from archive import task_files
     rows = task_files(con, task["id"])
-    if not rows or len(rows)!=con.execute("SELECT count(*) FROM task_versions WHERE task=?", (task["id"],)).fetchone()[0]:
+    if len(rows)!=con.execute("SELECT count(*) FROM task_versions WHERE task=?", (task["id"],)).fetchone()[0]:
         raise ValueError("작업에 파일을 연결하고 휴지통 항목을 먼저 복원하세요.")
     old, new, package, replacement = [fields.get(k,"").strip() for k in ("old","new","package","replacement")]
     if bool(old)!=bool(new) or bool(package)!=bool(replacement):
@@ -135,22 +204,35 @@ def transform(con, task, fields, raw):
         if name in originals or PurePosixPath(name).suffix.lower() not in SOURCE_TYPES:
             raise ValueError("중복 경로 또는 압축 문서가 있습니다. 단일 소스 파일로 구성한 작업을 사용하세요.")
         size += con.execute("SELECT length(original) FROM versions WHERE id=?", (row["id"],)).fetchone()[0]
-        if size>MAX:
-            raise ValueError("일괄 검토는 작업당 원문 4MB 이내로 나눠 주세요.")
+        if size>LIMIT:
+            raise ValueError("일괄 검토는 작업당 원문 24MB 이내로 나눠 주세요.")
         originals[name] = con.execute("SELECT original FROM versions WHERE id=?", (row["id"],)).fetchone()[0]
         sources[name] = row
-    incoming, hunks = {}, {}
+    incoming, edits = {}, {}
     if raw.startswith(b"PK"):
         try:
             incoming = imported(raw, originals, task["id"])
         except (zipfile.BadZipFile, KeyError, TypeError, AttributeError, RuntimeError, OSError, NotImplementedError) as exc:
             raise ValueError("원래 manifest.json과 source 폴더가 포함된 ZIP인지 확인하세요.") from exc
     elif raw:
-        for path, edits in patches(text(raw)).items():
-            candidates = [path] if path in sources else [n for n in sources if n.endswith("/"+path)]
-            if len(candidates)!=1 or candidates[0] in hunks:
-                raise ValueError(f"작업 안에서 경로를 하나로 특정할 수 없습니다. {path}")
-            hunks[candidates[0]] = edits
+        added = 0
+        for path, patch in patches(text(raw)).items():
+            if not patch.source:
+                if added >= 500:
+                    raise ValueError("한 번에 500개까지 추가할 수 있습니다.")
+                if path in sources:
+                    raise ValueError(f"추가할 파일이 이미 있습니다. {path}")
+                sources[path] = {"id":f"add_{added}", "n":0}
+                originals[path] = b""
+                added += 1
+                name = path
+            else:
+                candidates = [path] if path in sources else [n for n in sources if n.endswith("/"+path)]
+                if len(candidates)!=1 or candidates[0] in edits:
+                    raise ValueError(f"작업 안에서 경로를 하나로 특정할 수 없습니다. {path}")
+                name = candidates[0]
+            edits[name] = patch
+    java_only = fields.get("java_only") == "1"
     results, seen, total = [], set(), 0
     for name, row in sources.items():
         before, codec = decode_source(originals[name])
@@ -159,32 +241,47 @@ def transform(con, task, fields, raw):
             after, codec = decode_source(incoming[name])
             if after.replace("\r\n","\n")==before.replace("\r\n","\n") and not old and not package:
                 raise ValueError("줄바꿈 또는 인코딩만 다른 파일은 새 버전 올리기를 사용하세요.")
-        if name in hunks:
+        patch = edits.get(name)
+        target = name
+        if patch:
             try:
-                after = apply_patch(after,hunks[name])
+                if patch.hunks:
+                    after = apply_patch(after,patch)
+                prefix = name.removesuffix(patch.source) if patch.source else ""
+                target = prefix + patch.target if patch.target else ""
+                if not target and after:
+                    raise ValueError("삭제 패치가 원문 전체와 일치하지 않습니다.")
             except ValueError as error:
                 raise ValueError(f"{name} · {error}") from error
-        if name not in incoming and "\r\n" in before:
-            after = after.replace("\n","\r\n")
-        target = name
+        if name not in incoming:
+            if not patch or not patch.hunks:
+                after = before
+            elif "\r\n" in before:
+                after = after.replace("\n","\r\n")
         if old:
-            if name.startswith(old+"/"):
-                target = new + name[len(old):]
-            if after.count(old)*len(new)>MAX:
+            if target.startswith(old+"/"):
+                target = new + target[len(old):]
+            if after.count(old)*len(new)>LIMIT:
                 raise ValueError("치환 결과가 너무 큽니다.")
             after = after.replace(old,new)
-        if package:
-            if after.count(package)*len(replacement)>MAX:
+        if package and (not java_only or target.lower().endswith(".java")):
+            if after.count(package)*len(replacement)>LIMIT:
                 raise ValueError("치환 결과가 너무 큽니다.")
-            after = re.sub(r"(?<![\w.])"+re.escape(package)+r"(?!\w)", lambda _: replacement,after)
-        target = path_of(target)
-        if target.casefold() in seen:
-            raise ValueError("변경한 파일 경로가 중복됩니다.")
-        seen.add(target.casefold())
+            if java_only:
+                after = java_packages(after,package,replacement)
+            else:
+                after = re.sub(r"(?<![\w.])"+re.escape(package)+r"(?!\w)", lambda _: replacement,after)
+        if target:
+            target = path_of(target)
+            if target.casefold() in seen or PurePosixPath(target).suffix.lower() not in SOURCE_TYPES:
+                raise ValueError("변경한 파일 경로가 중복되거나 지원하지 않는 형식입니다.")
+            seen.add(target.casefold())
         data = originals[name] if after == before and name not in incoming else after.encode(codec)
         total += len(data)
-        if total>MAX:
-            raise ValueError("변경 결과 합계가 4MB를 초과합니다.")
+        if total>LIMIT:
+            raise ValueError("변경 결과 합계가 24MB를 초과합니다.")
+        if patch and not patch.source:
+            name = ""
         if after!=before or target!=name or name in incoming:
             results.append((row,name,target,before,after,data))
     if not results:
@@ -202,14 +299,21 @@ def panel(tid,csrf):
     <label>변경 경로<input name="new" maxlength="300" placeholder="app/src"></label></div>
     <div class="split"><label>기존 패키지<input name="package" maxlength="160" placeholder="com.example"></label>
     <label>변경 패키지<input name="replacement" maxlength="160" placeholder="org.example"></label></div>
-    <p>경로는 폴더 접두어와 본문에서, 패키지는 본문 전체에서 치환합니다. 경로가 달라진 파일은 원본을 유지하고 새 문서로 만듭니다.</p>
+    <label><input type="checkbox" name="java_only" value="1"> 패키지는 Java package·import 선언만 변경</label>
+    <p>기본 치환 범위는 본문 전체입니다. 경로는 폴더 접두어도 바꿉니다. 추가 경로는 프로젝트 기준이며 삭제와 이름 변경은 후속 작업에만 반영합니다. 원본 문서는 유지됩니다.</p>
     <button>변경 미리보기</button></form></details>"""
 
 
 def review_diff(base, change, name, label):
+    if base == change:
+        return '<p>본문 차이 없음</p>'
+    if max(base.count("\n"),change.count("\n")) > 50000 or max(len(base),len(change)) > PART_SIZE:
+        return "".join(f'<details><summary>{label} · {start+1}~{min(start+PART_SIZE,len(value))}자</summary>'
+                       f'<pre class="source">{h(value[start:start+PART_SIZE])}</pre></details>'
+                       for label,value in (("기준본",base),("변경본",change)) for start in range(0,len(value),PART_SIZE))
     lines = difflib.unified_diff(base.splitlines(True),change.splitlines(True),name,label,n=3)
     diff = "".join(f'<span class="{"added" if line.startswith("+") else "removed" if line.startswith("-") else "context"}">{h(line.rstrip(chr(10)))}</span>\n' for line in lines)
-    return f'<pre class="source">{diff or "본문 차이 없음"}</pre>'
+    return f'<pre class="source">{diff}</pre>'
 
 
 def review_head(con, row):
@@ -225,39 +329,76 @@ def resolution_token(signature, base, head):
 def review(con, fields, files, user, csrf, folders):
     from app import find, go, number, response, signed
     tid = number(fields.get("task"))
-    commit = "signature" in fields
-    if commit:
-        con.execute("BEGIN IMMEDIATE")
-    else:
-        con.execute("BEGIN")
+    reviewed = "signature" in fields
+    commit = reviewed and "part" not in fields
+    con.execute("BEGIN IMMEDIATE" if commit else "BEGIN")
     task = find(con,"SELECT * FROM tasks WHERE id=?",(tid,))
-    args = {k:fields.get(k,"") for k in ("old","new","package","replacement")}
-    raw = base64.b64decode(fields.get("payload",""),validate=True) if commit else files.get("bundle",[("",b"")])[0][1]
-    if len(raw)>MAX or any(len(v)>300 for v in args.values()):
-        raise ValueError("입력 파일은 최대 4MB입니다.")
+    args = {k:fields.get(k,"") for k in ("old","new","package","replacement","java_only")}
+    raw = base64.b64decode(fields.get("payload",""),validate=True) if reviewed else files.get("bundle",[("",b"")])[0][1]
+    if len(raw)>LIMIT or any(len(v)>300 for v in args.values()):
+        raise ValueError("입력 파일은 최대 24MB입니다.")
     results = transform(con,task,args,raw)
     from archive import task_files
     pins = [(r["id"],r["path"]) for r in task_files(con,tid)]
     heads = [(r["id"],name,target,hashlib.sha256(data).hexdigest()) for r,name,target,_,_,data in results]
-    signature = signed(json.dumps(["review",user["id"],tid,pins,heads]))
+    signature = signed(json.dumps(["review",user["id"],tid,args,pins,heads]))
+    if reviewed and not hmac.compare_digest(signature.encode(),fields["signature"].encode()):
+        raise ValueError("검토한 파일이 변경됐습니다. 다시 확인하세요.")
     if commit:
-        if not hmac.compare_digest(signature.encode(),fields["signature"].encode()):
-            raise ValueError("검토한 파일이 변경됐습니다. 다시 확인하세요.")
         return go(store_changes(con, task, results, fields, user))
+    parts, size = [[]], 0
+    for item in results:
+        _,_,_,before,_,data = item
+        weight = max(len(before.encode()),len(data))
+        if parts[-1] and (size + weight > PART_SIZE or len(parts[-1]) >= 50):
+            parts.append([])
+            size = 0
+        parts[-1].append(item)
+        size += weight
+    part = number(fields.get("part",1))
+    if not 1 <= part <= len(parts):
+        raise ValueError("검토할 묶음을 확인하세요.")
     payload = base64.b64encode(raw).decode()
     inputs = "".join(hidden(k,v) for k,v in {**args,"task":tid,"csrf":csrf,"payload":payload,"signature":signature}.items())
+    nav = ""
+    if len(parts)>1:
+        other = 0
+        for group in parts:
+            if group is parts[part-1]:
+                continue
+            for row,*_ in group:
+                base = row["id"]
+                if fields.get(f"pick_{base}"):
+                    other += 1
+                    for key in (f"pick_{base}",f"reviewed_{base}"):
+                        if key in fields:
+                            inputs += hidden(key,fields[key])
+        nav = f'<p>묶음 {part} / {len(parts)} · 다른 묶음에서 {other}개 선택</p><div class="links">'
+        if part>1:
+            nav += f'<button name="part" value="{part-1}">이전 묶음</button>'
+        if part<len(parts):
+            nav += f'<button name="part" value="{part+1}">다음 묶음</button>'
+        nav += "</div>"
     blocks = []
     conflicts = 0
-    budget = MAX
-    for r,name,target,before,after,data in results:
-        head = review_head(con,r)
+    budget = PART_SIZE
+    for r,name,target,before,after,data in parts[part-1]:
+        head = review_head(con,r) if name else None
         base = r["id"]
-        diff = review_diff(before,after,name,target)
-        if head["id"] == base:
-            blocks.append(f"""<section class="review-item"><label><input type="checkbox" name="pick_{base}" value="1">
-            {h(name)} · v{r['n']}</label><p>→ {h(target)}</p>{diff}</section>""")
+        choice = fields.get(f"pick_{base}","")
+        kind = "추가" if not name else "삭제" if not target else "이름 변경" if name != target else "수정"
+        label = f"{kind} · {h(name or target)}" + (f" · v{r['n']}" if name else "")
+        diff = review_diff(before,after,name or "/dev/null",target or "/dev/null")
+        if not head or head["id"] == base:
+            checked = " checked" if choice == "1" else ""
+            detail = "후속 작업에서 제외 · 원본 유지" if not target else "→ " + h(target) if name and target != name else ""
+            blocks.append(f"""<section class="review-item"><label><input type="checkbox" name="pick_{base}" value="1"{checked}>
+            {label}</label><p>{detail}</p>{diff}</section>""")
             continue
         conflicts += 1
+        proof = resolution_token(signature, base, head["id"])
+        if choice and fields.get(f"reviewed_{base}") != proof:
+            raise ValueError("서버 최신본이 변경됐습니다. 다시 검토하세요.")
         server = f"서버 최신본 v{head['n']}"
         resolution = "파일명이나 형식이 변경됐거나 비교 용량을 초과했습니다. 최신본을 다시 연결해 검토하세요."
         if head["filename"] == r["filename"] and head["size"] <= budget:
@@ -268,27 +409,31 @@ def review(con, fields, files, user, csrf, folders):
             except ValueError:
                 current = None
             if current is not None:
-                proof = resolution_token(signature, base, head["id"])
                 identical = raw_head == data and target == name
-                option = "" if identical else '<option value="incoming">수정본을 새 버전으로 저장</option>'
-                if target != name:
-                    option = '<option value="incoming">수정본을 변경 경로에 복사</option>'
+                option = ""
+                if target and not identical:
+                    action = "수정본을 새 버전으로 저장" if target == name else "수정본을 변경 경로에 복사"
+                    option = f'<option value="incoming"{" selected" if choice == "incoming" else ""}>{action}</option>'
                 resolution = f"""{hidden(f"reviewed_{base}",proof)}
                 <label>이 파일 처리<select name="pick_{base}">
                 <option value="">건너뛰기 · 기준본 유지</option>
-                <option value="server">{server} 연결{" · 수정본과 동일" if identical else ""}</option>{option}
+                <option value="server"{" selected" if choice == "server" else ""}>{server} 연결{" · 수정본과 동일" if identical else ""}</option>{option}
                 </select></label>
                 <details><summary>기준본 v{r['n']} 보기</summary><pre class="source">{h(before)}</pre></details>
                 <details open><summary>기준본 → {server}</summary>{review_diff(before,current,name,server)}</details>"""
-        blocks.append(f"""<section class="review-item conflict"><h2>{h(name)}</h2>
+        blocks.append(f"""<section class="review-item conflict"><h2>{label}</h2>
         <p>충돌 · 기준본 v{r['n']} / {server} · {h(head['filename'])}</p>{resolution}
         <details open><summary>기준본 → 수정본 · {h(target)}</summary>{diff}</details></section>""")
     warning = f'<p role="status">충돌 {conflicts}건 · 전체 선택에서 제외됩니다. 파일별로 처리 방법을 선택하세요.</p>' if conflicts else ""
-    toggle = '<button type="button" id="toggle-picks" hidden>전체 선택</button>' if conflicts < len(results) else ""
+    toggle = '<button type="button" id="toggle-picks" hidden>전체 선택</button>' if conflicts < len(parts[part-1]) else ""
+    scope = ""
+    if args["package"]:
+        scope = "Java package·import 선언만" if args["java_only"] == "1" else "모든 파일의 본문 전체"
+        scope = f'<p>패키지 치환 범위 · {scope} · {h(args["package"])} → {h(args["replacement"])}</p>'
     body = f"""<article class="document"><a href="/archive/tasks?task={tid}">작업으로 돌아가기</a>
-    <h1>변경 검토 · {len(results)}개 파일</h1><form method="post" action="/archive/review" class="stack">
-    {inputs}{warning}{toggle}{''.join(blocks)}
-    <label>작업 메모<input name="done" maxlength="500"></label><button class="primary">선택한 파일로 후속 작업 만들기</button></form></article>"""
+    <h1>변경 검토 · {len(results)}개 파일</h1><form method="post" action="/archive/review" class="stack" enctype="multipart/form-data">
+    {inputs}{scope}{nav}{warning}{toggle}{''.join(blocks)}
+    <label>작업 메모<input name="done" maxlength="500" value="{h(fields.get("done",""))}"></label><button class="primary">선택한 파일로 후속 작업 만들기</button></form></article>"""
     return response(layout("변경 검토",body,user,csrf,folders=folders))
 
 
@@ -296,19 +441,32 @@ def store_changes(con, task, results, fields, user):
     from archive import task_files
     from app import document
     pid = task["project_id"]
+    destinations = [target for row,name,target,*_ in results if target and target != name
+                    and fields.get(f"pick_{row['id']}") in ("1","incoming")]
+    if destinations:
+        paths = {"/".join(filter(None,r)).casefold() for r in con.execute("""
+            SELECT f.path,v.filename FROM folders f JOIN documents d ON d.folder_id=f.id
+            JOIN versions v ON v.document_id=d.id WHERE f.project_id=?""",(pid,))}
+        folders = {r[0].casefold() for r in con.execute("SELECT path FROM folders WHERE project_id=?",(pid,))}
+        for target in destinations:
+            parents = {str(parent) for parent in PurePosixPath(target.casefold()).parents}
+            if target.casefold() in paths or target.casefold() in folders or parents & paths:
+                raise ValueError(f"대상 경로가 기존 파일 또는 폴더와 충돌합니다. {target}")
+            paths.add(target.casefold())
+            folders.update(parents)
     chosen = {}
     for row,name,target,before,after,data in results:
         base = row["id"]
         choice = fields.get(f"pick_{base}")
         if not choice:
             continue
-        doc = document(con,row["document_id"])
-        head = review_head(con,row)
-        if doc["project_id"] != pid:
+        doc = document(con,row["document_id"]) if name else None
+        head = review_head(con,row) if name else None
+        if doc and doc["project_id"] != pid:
             raise ValueError("프로젝트가 변경됐습니다.")
-        if head["id"] != base:
+        if head and head["id"] != base:
             proof = resolution_token(fields["signature"], base, head["id"])
-            if choice not in ("server","incoming") or not hmac.compare_digest(
+            if choice not in ("server","incoming") or (not target and choice != "server") or not hmac.compare_digest(
                     proof.encode(), fields.get(f"reviewed_{base}","").encode()):
                 raise ValueError(f"{name}의 최신 버전이 변경됐습니다. 다시 검토하세요.")
             if choice == "server" or (name == target and con.execute(
@@ -317,18 +475,18 @@ def store_changes(con, task, results, fields, user):
                 continue
         elif choice != "1":
             raise ValueError("검토한 파일을 다시 확인하세요.")
+        if not target:
+            chosen[base] = None
+            continue
         dest = PurePosixPath(target)
-        fid = doc["folder_id"]
+        fid = doc["folder_id"] if doc else None
         if name!=target:
             directory = dest.parent.as_posix() if len(dest.parts)>1 else ""
             fid = ensure_folder(con,pid,directory) if directory else con.execute(
                 "SELECT id FROM folders WHERE project_id=? AND path=''", (pid,)).fetchone()[0]
-            if con.execute("""SELECT 1 FROM documents d JOIN versions v ON v.document_id=d.id
-                WHERE d.folder_id=? AND lower(v.filename)=lower(?)""",(fid,dest.name)).fetchone():
-                raise ValueError(f"대상 파일이 이미 있습니다. {target}")
         folder = con.execute("SELECT * FROM folders WHERE id=?", (fid,)).fetchone()
         extras = [(a[0][12:],a[1]) for a in con.execute(
-            "SELECT name,data FROM assets WHERE version_id=? AND name LIKE 'attachments/%'",(row["id"],))]
+            "SELECT name,data FROM assets WHERE version_id=? AND name LIKE 'attachments/%'",(base,))] if name else []
         _, vid = upload(con,folder,dest.name,data,extras,{"done":fields.get("done","") or "일괄 변경"},
                         user["name"],doc["id"] if name==target else None)
         chosen[row["id"]] = vid
@@ -336,8 +494,10 @@ def store_changes(con, task, results, fields, user):
         raise ValueError("저장할 파일을 하나 이상 선택하세요.")
     new = con.execute("INSERT INTO tasks(project_id,title,status,instructions,checklist) VALUES(?,?,?,?,?)",
         (pid,task["title"][:145]+" 수정본","준비",task["instructions"],task["checklist"])).lastrowid
+    versions = {r["id"]:r["id"] for r in task_files(con,task["id"])}
+    versions.update(chosen)
     con.executemany("INSERT INTO task_versions VALUES(?,?)",
-                    [(new,chosen.get(r["id"],r["id"])) for r in task_files(con,task["id"])])
+                    [(new,vid) for vid in versions.values() if vid is not None])
     con.execute("INSERT INTO task_log(task,author,status,done,next) VALUES(?,?,?,?,?)",
         (new,user["name"],"준비",f"작업 {task['id']}에서 {len(chosen)}개 변경 · "+fields.get("done","")[:500],"변경 파일 검증"))
     return f"/archive/tasks?task={new}"

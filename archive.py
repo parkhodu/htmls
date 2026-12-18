@@ -6,7 +6,7 @@ import secrets
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from pages import h, hidden, layout
+from pages import h, hidden, index_status, layout
 from storage import LIMIT, SOURCE_TYPES, ensure_folder, safe_name, text, upload
 
 STATES = ("준비", "작업 중", "검증 대기", "검증 완료", "완료", "보류", "오류 발생")
@@ -51,11 +51,14 @@ def document_actions(con, user, csrf, doc, ver):
         <button>메모 저장</button></form></details>"""
         action += post("/archive/trash", csrf, "휴지통으로", kind="doc", item=did)
         if ver["entry"].lower().endswith((".htm",".html")):
-            snapshot = con.execute("SELECT content FROM screen_text WHERE version_id=?", (vid,)).fetchone()
-            action += f"""<details><summary>실행 화면 통합검색</summary>
+            snapshot = con.execute("""SELECT v.n,st.updated,t.content FROM versions v JOIN screen_text t ON t.version_id=v.id
+                LEFT JOIN screen_times st ON st.version_id=t.version_id
+                WHERE v.document_id=? AND v.n<=? ORDER BY v.n DESC LIMIT 1""", (did,ver["n"])).fetchone()
+            status = index_status(ver["n"],snapshot["n"] if snapshot else None,snapshot["updated"] if snapshot else None)
+            action += f"""<details><summary>실행 화면 통합검색</summary><p>{status}</p>
             <form class="stack" action="/archive/screen" method="post">{hidden("csrf",csrf)}{hidden("version",vid)}
             <button type="button" id="capture-text">현재 화면 글자 가져오기</button>
-            <label>검색에 포함할 글자 (비우고 저장하면 삭제)<textarea rows="6" name="content" id="snapshot" maxlength="100000">{h(snapshot[0] if snapshot else "")}</textarea></label>
+            <label>검색에 포함할 글자 (비우고 저장하면 삭제)<textarea rows="6" name="content" id="snapshot" maxlength="100000">{h(snapshot["content"] if snapshot and snapshot["n"] == ver["n"] else "")}</textarea></label>
             <button>검색 내용 저장</button></form></details>"""
     code = ""
     if not ver["entry"].lower().endswith((".html", ".htm")):
@@ -527,9 +530,9 @@ def screen(con, path, params, user, csrf, projects, folders):
         for row in files:
             content += f'<p><a href="/documents/{row["document_id"]}?version={row["id"]}">{h(row["path"])}/{h(row["filename"])} (버전 {row["n"]})</a></p>'
         if user["admin"]:
+            from workbench import panel
+            content += panel(tid,csrf)
             if files:
-                from workbench import panel
-                content += panel(tid,csrf)
                 content += post("/archive/restore-task", csrf, "이 작업의 파일을 새 버전으로 복원", task=tid)
             options = "".join(f'<option {"selected" if task["status"]==s else ""}>{s}</option>' for s in STATES)
             choices = con.execute("""SELECT v.id,v.n,v.filename,f.path FROM versions v JOIN documents d ON d.id=v.document_id

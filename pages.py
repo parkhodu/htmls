@@ -147,6 +147,14 @@ def folder_form(csrf, project_id, parent=None):
     <button class="primary">{summary}</button></form></details>"""
 
 
+def index_status(n, indexed_n, updated):
+    if indexed_n is None:
+        return "화면 색인 없음"
+    status = "색인 갱신 필요" if n != indexed_n or not updated else "색인 갱신"
+    when = f'<time datetime="{h(updated)}Z" data-utc>{h(updated)} UTC</time>' if updated else "시각 미상"
+    return f"{status} · v{indexed_n} · {when}"
+
+
 def home(user, csrf, folders, project, folder, notes, docs, query="", last_folder=None,
          related_versions=(), view="", pending=""):
     children = {}
@@ -193,6 +201,7 @@ def home(user, csrf, folders, project, folder, notes, docs, query="", last_folde
             <div class="links">{new_note}{bundle}</div></div>{latest}{history}</details>"""
     rows = "".join(f"""<tr><td><a href="/documents/{d["id"]}">{h(d["title"])}</a>
         <small>{h(d["filename"]) if d["filename"] != d["title"] else ""} {h(d["tags"])}</small>
+        {f'<small>{index_status(d["n"],d["indexed_n"],d["indexed_at"])}</small>' if d["indexed_n"] and d["entry"].lower().endswith((".html",".htm")) else ""}
         {f'<small>{h(d["excerpt"])}</small>' if d.get("excerpt") else ""}</td>
         <td>{h(d["project"])}{f' / {h(d["path"])}' if d["path"] else ""}</td>
         <td>v{d["n"]}</td><td><time datetime="{h(d["created"])}Z" data-utc>{h(d["created"])} UTC</time></td></tr>""" for d in docs)

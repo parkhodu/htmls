@@ -193,9 +193,12 @@ def list_documents(con, projects, project, folder, keyword, folders):
         params.append(folder["id"])
     allowed = {f["id"] for f in folders}
     select_body = "v.body || ' ' || coalesce((SELECT content FROM screen_text WHERE version_id=v.id),'') AS body" if keyword else "'' body"
-    rows = con.execute(f"""SELECT d.folder_id,d.id,d.title,p.name project,f.path,v.n,v.created,v.filename,coalesce((SELECT tags FROM labels WHERE doc=d.id),'') tags,{select_body} FROM documents d
+    rows = con.execute(f"""SELECT d.folder_id,d.id,d.title,p.name project,f.path,v.n,v.created,v.filename,v.entry,sv.n AS indexed_n,st.updated AS indexed_at,coalesce((SELECT tags FROM labels WHERE doc=d.id),'') tags,{select_body} FROM documents d
         JOIN folders f ON f.id=d.folder_id JOIN projects p ON p.id=f.project_id
         JOIN versions v ON v.id=(SELECT id FROM versions WHERE document_id=d.id ORDER BY n DESC LIMIT 1)
+        LEFT JOIN versions sv ON sv.id=(SELECT x.id FROM versions x JOIN screen_text t ON t.version_id=x.id
+            WHERE x.document_id=d.id ORDER BY x.n DESC LIMIT 1)
+        LEFT JOIN screen_times st ON st.version_id=sv.id
         WHERE {' AND '.join(criteria)} ORDER BY v.id DESC""", params)
     needle = normalize(keyword)
     matches = []

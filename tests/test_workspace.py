@@ -289,7 +289,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def proposed(self, data=b"", **args):
         import html
-        body, kind = upload_body("changes.diff",data,self.csrf,2,task=1,**args)
+        body, kind = upload_body("changes.diff",data,self.csrf,2,task=args.pop("task",1),**args)
         status,_,page = call("/archive/review","POST",body.replace(b'name="file"',b'name="bundle"'),kind,self.owner)
         self.assertEqual(status,200,page[:900])
         self.review_page = page.decode()
@@ -360,6 +360,119 @@ class WorkspaceTests(unittest.TestCase):
         fields = self.proposed(out.getvalue())
         self.assertEqual(self.archive_post("/archive/review",**fields,pick_1="1")[0],303)
         self.assertEqual(call("/versions/3/original",cookie=self.owner)[2],b"class One {}")
+
+    def test_git_patch_add_delete_rename_keeps_base(self):
+        self.task_pair()
+        diff = (b"diff --git a/One.java b/New.java\nsimilarity index 100%\nrename from One.java\nrename to New.java\n"
+                b"diff --git a/Two.java b/Two.java\ndeleted file mode 100644\nindex aaa..000\n"
+                b"--- a/Two.java\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-package demo.src;\n-// src/main\n"
+                b"diff --git a/src/Added.java b/src/Added.java\nnew file mode 100644\n"
+                b"--- /dev/null\n+++ b/src/Added.java\n@@ -0,0 +1 @@\n+class Added {}\n")
+        fields = self.proposed(diff)
+        for label in ("추가", "삭제", "이름 변경"):
+            self.assertIn(label,self.review_page)
+        self.assertEqual(self.archive_post("/archive/review",**fields,pick_1="1",pick_2="1",pick_add_0="1")[0],303)
+        for tid, expected in [(1,{"01 작업 기록/One.java","01 작업 기록/Two.java"}),(2,{"01 작업 기록/New.java","src/Added.java"})]:
+            with zipfile.ZipFile(io.BytesIO(call(f"/archive/tasks?task={tid}&export=1",cookie=self.owner)[2])) as z:
+                self.assertEqual({f[7:] for f in z.namelist() if f.startswith("source/")},expected)
+
+    def test_large_review_preserves_picks_across_parts(self):
+        for i,name in enumerate(("One.java","Two.java"),1):
+            self.browser_upload(name,b"package demo.src;\n" + b"// padding\n"*4 + b"x"*(2*1024*1024))
+            self.archive_post("/archive/task",project=1,task="" if i==1 else 1,title="Split",version=i)
+        fields = self.proposed(package="demo.src",replacement="new.app",java_only="1")
+        self.assertIn("묶음 1 / 2",self.review_page)
+        self.assertNotIn("pick_2",self.review_page)
+        status,_,page = self.archive_post("/archive/review",**fields,part="2",pick_1="1")
+        self.assertEqual(status,200)
+        self.assertIn("묶음 2 / 2",page.decode())
+        self.assertIn(b'type="hidden" name="pick_1" value="1"',page)
+        self.assertIn(b'name="pick_2"',page)
+        self.assertEqual(self.archive_post("/archive/review",**fields,pick_1="1",pick_2="1")[0],303)
+        with database() as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM versions WHERE n=2").fetchone()[0],2)
+
+    def test_git_empty_file_add_and_delete(self):
+        self.task_pair()
+        fields = self.proposed(b"diff --git a/empty.java b/empty.java\nnew file mode 100644\nindex 0000000..e69de29\n")
+        self.assertEqual(self.archive_post("/archive/review",**fields,pick_add_0="1")[0],303)
+        self.assertEqual(call("/versions/3/original",cookie=self.owner)[2],b"")
+        fields = self.proposed(b"diff --git a/empty.java b/empty.java\ndeleted file mode 100644\nindex e69de29..0000000\n",task=2)
+        self.assertEqual(self.archive_post("/archive/review",**fields,pick_3="1")[0],303)
+        with database() as con:
+            self.assertEqual([r[0] for r in con.execute("SELECT task FROM task_versions WHERE version=3")],[2])
+        from workbench import patches
+        with self.assertRaises(ValueError):
+            patches("diff --git a/b.java b/b.java\nnew file mode 100644\nindex 0000000..1234567\n")
+
+    def test_git_quoted_rename_preserves_exact_bytes(self):
+        original = b"line1\r\nline2\n"
+        self.browser_upload("One.java",original)
+        self.archive_post("/archive/task",project=1,title="Rename",version=1)
+        fields = self.proposed(b'diff --git a/One.java "b/\\355\\225\\234.java"\n'
+                               b'rename from One.java\nrename to "\\355\\225\\234.java"\n')
+        self.assertIn("한.java", self.review_page)
+        self.assertEqual(self.archive_post("/archive/review",**fields,pick_1="1")[0],303)
+        self.assertEqual(call("/versions/2/original",cookie=self.owner)[2],original)
+
+    def test_partial_delete_and_stale_delete_rejected(self):
+        self.task_pair()
+        partial = b"--- a/One.java\n+++ /dev/null\n@@ -1 +0,0 @@\n-package demo.src;\n"
+        body, kind = upload_body("bad.diff",partial,self.csrf,2,task=1)
+        self.assertEqual(call("/archive/review","POST",body.replace(b'name="file"',b'name="bundle"'),kind,self.owner)[0],400)
+        self.browser_upload("One.java",b"changed",document=1)
+        fields = self.proposed(partial.replace(b"-1 ",b"-1,2 ")+b"-// src/main\n")
+        self.assertNotIn('value="incoming"',self.review_page)
+        self.assertEqual(self.archive_post("/archive/review",**fields,pick_1="incoming")[0],400)
+
+    def test_diff_conflicting_destination_rolls_back(self):
+        self.task_pair()
+        fields = self.proposed(b"--- a/Two.java\n+++ b/Taken.java\n@@ -1 +1 @@\n-package demo.src;\n+package x;\n",
+                               package="demo.src",replacement="new.app")
+        self.browser_upload("taken.java",b"class Taken {}")
+        self.assertEqual(self.archive_post("/archive/review",**fields,pick_1="1",pick_2="1")[0],400)
+        with database() as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM versions").fetchone()[0],3)
+            self.assertEqual(con.execute("SELECT count(*) FROM tasks").fetchone()[0],1)
+
+    def test_java_declarations_preserve_comments_literals_and_other_files(self):
+        raw = (b"/*\nimport demo.src.Ignore;\n*/\npackage demo.src.sub;\nimport static demo.src.Foo.*;\n"
+               b"import /* demo.src */ demo.src.Other;\nimport demo.src2.Foo;\n// import demo.src.No;\nString s=\"demo.src\";\n"
+               b'String t="""\nimport demo.src.No;\n""";\n')
+        for i,name in enumerate(("App.java","Info.txt"),1):
+            self.browser_upload(name,raw)
+            self.archive_post("/archive/task",project=1,task="" if i==1 else 1,title="Java",version=i)
+        fields = self.proposed(package="demo.src",replacement="new.app",java_only="1")
+        self.assertNotIn("pick_2",self.review_page)
+        self.assertEqual(self.archive_post("/archive/review",**fields,pick_1="1")[0],303)
+        self.assertEqual(call("/versions/3/original",cookie=self.owner)[2],
+                         raw.replace(b"package demo.src.",b"package new.app.").replace(b"static demo.src.",b"static new.app.")
+                         .replace(b"*/ demo.src.",b"*/ new.app."))
+
+    def test_old_screen_writer_after_upgrade(self):
+        self.browser_upload("Page.html",b"<p>first</p>")
+        self.archive_post("/archive/screen",version=1,content="FreshContent")
+        with database() as con:
+            con.execute("INSERT OR REPLACE INTO screen_text VALUES(?,?)",(1,"RollbackContent"))
+        self.assertRegex(call("/?q=RollbackContent",cookie=self.owner)[2].decode(),r"색인 갱신 · v1 · <time")
+        self.archive_post("/archive/screen",version=1,content="")
+        self.assertNotIn("색인 갱신",call("/",cookie=self.owner)[2].decode())
+
+    def test_screen_index_timestamp_stale_and_upgrade(self):
+        self.browser_upload("Page.html",b"<p>first</p>")
+        with database() as con:
+            con.execute("DROP TABLE screen_text")
+            con.execute("CREATE TABLE screen_text(version_id INTEGER PRIMARY KEY,content TEXT NOT NULL)")
+            con.execute("INSERT INTO screen_text VALUES(1,'LegacyContent')")
+        initialize()
+        self.assertIn("시각 미상",call("/?q=LegacyContent",cookie=self.owner)[2].decode())
+        self.archive_post("/archive/screen",version=1,content="FreshContent")
+        self.assertRegex(call("/documents/1",cookie=self.owner)[2].decode(),r"색인 갱신.*\d{4}-\d\d-\d\d")
+        self.browser_upload("Page.html",b"<p>second</p>",document=1)
+        self.assertIn("색인 갱신 필요",call("/",cookie=self.owner)[2].decode())
+        self.assertNotIn("Page.html",call("/?q=FreshContent",cookie=self.owner)[2].decode())
+        self.archive_post("/archive/screen",version=2,content="UpdatedContent")
+        self.assertNotIn("색인 갱신 필요",call("/",cookie=self.owner)[2].decode())
 
     def test_folder_scope_screen_search_and_revocation(self):
         self.browser_upload("allowed.html",b"<p>Allowed</p>")

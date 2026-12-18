@@ -86,8 +86,8 @@ td { overflow-wrap:anywhere; }
 .batch, .review-item { border-top:1px solid var(--color-rule); padding-block:1rem; }
 .batch summary, .review-item label { font-weight:650; cursor:pointer; }
 .review-item .source { max-height:55dvh; }
-.review-item input[type=checkbox] { width:1.35rem; min-height:1.35rem; vertical-align:middle; }
-.review-item label { display:block; padding-block:.6rem; }
+.batch input[type=checkbox], .review-item input[type=checkbox] { width:1.35rem; min-height:1.35rem; vertical-align:middle; }
+.batch .stack label:has(input[type=checkbox]), .review-item label { display:block; padding-block:.6rem; }
 .batch .stack, .review-item { min-width:0; }
 #photo-preview { max-width:100%; max-height:50dvh; object-fit:contain; }
 #transcript { font:1rem/1.5 var(--font-code); }
