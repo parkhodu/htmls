@@ -289,19 +289,37 @@ def transform(con, task, fields, raw):
     return results
 
 
-def panel(tid,csrf):
+def panel(tid, csrf, count):
+    hint = (f"기준 파일 {count}개와 비교합니다. 파일을 선택하거나 아래 변경 규칙을 켜세요."
+            if count else "기준 파일이 없어 새 파일을 추가하는 패치만 적용할 수 있습니다. 기존 파일을 수정하려면 위에서 파일을 연결하세요.")
+    accept = 'accept=".diff,.patch,.zip"' if count else 'required accept=".diff,.patch"'
     return f"""<details class="batch"><summary>DIFF 적용 · 일괄 변경 · 수정본 가져오기</summary>
-    <form class="stack" method="post" action="/archive/review" enctype="multipart/form-data">
+    <form class="stack" id="batch-edit" method="post" action="/archive/review" enctype="multipart/form-data">
     {hidden("csrf",csrf)}{hidden("task",tid)}
-    <p>연결한 소스 버전을 기준으로 비교합니다. 파일과 경로 변경을 함께 지정할 수 있습니다.</p>
-    <label>패치 또는 수정한 반입 ZIP (선택)<input name="bundle" type="file" accept=".diff,.patch,.zip"></label>
-    <div class="split"><label>기존 경로<input name="old" maxlength="300" placeholder="src/main"></label>
-    <label>변경 경로<input name="new" maxlength="300" placeholder="app/src"></label></div>
-    <div class="split"><label>기존 패키지<input name="package" maxlength="160" placeholder="com.example"></label>
-    <label>변경 패키지<input name="replacement" maxlength="160" placeholder="org.example"></label></div>
-    <label><input type="checkbox" name="java_only" value="1"> 패키지는 Java package·import 선언만 변경</label>
-    <p>기본 치환 범위는 본문 전체입니다. 경로는 폴더 접두어도 바꿉니다. 추가 경로는 프로젝트 기준이며 삭제와 이름 변경은 후속 작업에만 반영합니다. 원본 문서는 유지됩니다.</p>
-    <button>변경 미리보기</button></form></details>"""
+    <p>{hint}</p>
+    <div class="bundle-field"><label>{"패치 또는 수정한 반입 ZIP" if count else "새 파일 추가 패치"} · 최대 {LIMIT//1024**2}MB
+      <input type="file" name="bundle" {accept} data-limit="{LIMIT}"></label>
+      <button type="button" id="clear-bundle" hidden>선택 해제</button></div>
+    <div class="batch-rules">
+      <label class="check-line"><input type="checkbox" aria-controls="path-rule">경로 일괄 변경</label>
+      <fieldset id="path-rule" disabled hidden>
+        <legend class="visually-hidden">경로 일괄 변경</legend>
+        <div class="rule-pair"><label>기존 경로<input name="old" required maxlength="300" placeholder="src/main"></label>
+        <label>변경 경로<input name="new" required maxlength="300" placeholder="app/src"></label></div>
+        <p>본문의 경로와 해당 경로로 시작하는 폴더를 함께 바꿉니다.</p>
+      </fieldset>
+      <label class="check-line"><input type="checkbox" aria-controls="package-rule">패키지 일괄 변경</label>
+      <fieldset id="package-rule" disabled hidden>
+        <legend class="visually-hidden">패키지 일괄 변경</legend>
+        <div class="rule-pair"><label>기존 패키지<input name="package" required maxlength="300" placeholder="com.example"></label>
+        <label>변경 패키지<input name="replacement" required maxlength="300" placeholder="org.example"></label></div>
+        <label class="check-line"><input type="checkbox" name="java_only" value="1">Java의 package·import 선언만 변경</label>
+        <p>선택하지 않으면 모든 파일의 본문에서 바꿉니다.</p>
+      </fieldset>
+    </div>
+    <div class="batch-submit"><p>새 경로는 프로젝트 기준입니다. 삭제와 이름 변경은 후속 작업에만 반영됩니다.</p>
+    <button class="primary">변경 미리보기</button></div>
+    </form></details>"""
 
 
 def review_diff(base, change, name, label):
@@ -361,8 +379,8 @@ def review(con, fields, files, user, csrf, folders):
     payload = base64.b64encode(raw).decode()
     inputs = "".join(hidden(k,v) for k,v in {**args,"task":tid,"csrf":csrf,"payload":payload,"signature":signature}.items())
     nav = ""
+    other = 0
     if len(parts)>1:
-        other = 0
         for group in parts:
             if group is parts[part-1]:
                 continue
@@ -430,10 +448,13 @@ def review(con, fields, files, user, csrf, folders):
     if args["package"]:
         scope = "Java package·import 선언만" if args["java_only"] == "1" else "모든 파일의 본문 전체"
         scope = f'<p>패키지 치환 범위 · {scope} · {h(args["package"])} → {h(args["replacement"])}</p>'
-    body = f"""<article class="document"><a href="/archive/tasks?task={tid}">작업으로 돌아가기</a>
-    <h1>변경 검토 · {len(results)}개 파일</h1><form method="post" action="/archive/review" class="stack" enctype="multipart/form-data">
-    {inputs}{scope}{nav}{warning}{toggle}{''.join(blocks)}
-    <label>작업 메모<input name="done" maxlength="500" value="{h(fields.get("done",""))}"></label><button class="primary">선택한 파일로 후속 작업 만들기</button></form></article>"""
+    body = f"""<article class="document review-page"><a href="/archive/tasks?task={tid}">← 작업으로 돌아가기</a>
+    <h1>변경 검토 · {len(results)}개 파일</h1><form method="post" action="/archive/review" class="stack" id="review-form" enctype="multipart/form-data">
+    {inputs}{scope}{nav}{warning}
+    <div class="review-bar">{toggle}<output id="picked-count" data-other="{other}" aria-live="polite"></output>
+    <button class="primary">후속 작업 만들기</button></div>
+    <label>작업 메모 (선택)<input name="done" maxlength="500" value="{h(fields.get("done",""))}"></label>
+    {''.join(blocks)}</form></article>"""
     return response(layout("변경 검토",body,user,csrf,folders=folders))
 
 
@@ -498,8 +519,10 @@ def store_changes(con, task, results, fields, user):
     versions.update(chosen)
     con.executemany("INSERT INTO task_versions VALUES(?,?)",
                     [(new,vid) for vid in versions.values() if vid is not None])
+    memo = fields.get("done","")[:500].strip()
+    done = f"작업 {task['id']}에서 {len(chosen)}개 변경" + (f" · {memo}" if memo else "")
     con.execute("INSERT INTO task_log(task,author,status,done,next) VALUES(?,?,?,?,?)",
-        (new,user["name"],"준비",f"작업 {task['id']}에서 {len(chosen)}개 변경 · "+fields.get("done","")[:500],"변경 파일 검증"))
+        (new,user["name"],"준비",done,"변경 파일 검증"))
     return f"/archive/tasks?task={new}"
 
 
@@ -514,10 +537,10 @@ def photo_panel(con,vid,csrf):
         <form id="photo-form" class="stack" method="post" action="/archive/capture">
         {hidden("csrf",csrf)}{hidden("version",vid)}
         <p>공유가 허용된 자료만 선택하세요. 인식은 NAS에서 처리하며 사진 저장은 별도입니다.</p>
-        <label>사진 선택<input type="file" accept="image/png,image/jpeg,image/webp" id="photo-file"></label>
-        <label>카메라 촬영<input type="file" accept="image/*" capture="environment" id="photo-camera"></label>
+        <div class="rule-pair"><label>사진 선택<input type="file" accept="image/png,image/jpeg,image/webp" id="photo-file"></label>
+        <label>카메라 촬영<input type="file" accept="image/*" capture="environment" id="photo-camera"></label></div>
         <canvas id="photo-preview" hidden></canvas>
-        <div class="links"><button type="button" data-op="recognize">글자 인식</button>
+        <div class="links"><button type="button" class="primary" data-op="recognize">글자 인식</button>
         <button type="button" data-op="save">이 버전에 사진 저장</button></div>
         {links}<output aria-live="polite"></output>
         <label>인식 결과 · 검토 후 삽입<textarea id="transcript" rows="7" spellcheck="false"></textarea></label>

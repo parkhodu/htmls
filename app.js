@@ -5,9 +5,10 @@ function localDates(root) {
     if (Number.isNaN(date.valueOf())) continue;
     const pad = n => String(n).padStart(2,"0");
     time.title = fullDate.format(date);
-    time.textContent = time.closest(".date")
-      ? pad(date.getMonth()+1)+"."+pad(date.getDate())+" "+pad(date.getHours())+":"+pad(date.getMinutes())
-      : time.title;
+    const stamp = pad(date.getMonth()+1)+"."+pad(date.getDate())+" "+pad(date.getHours())+":"+pad(date.getMinutes());
+    if (time.closest(".date")) time.textContent = stamp;
+    else if (time.closest("section[data-panel],.job")) time.textContent = date.getFullYear()+"."+stamp;
+    else time.textContent = time.title;
   }
 }
 localDates(document);
@@ -48,7 +49,24 @@ if (drawer) {
   });
   for (const node of document.querySelectorAll("[data-dialog]")) {
     node.onclick = () => {
-      byId(node.dataset.dialog).showModal();
+      const dialog = byId(node.dataset.dialog);
+      if (node.dataset.reader) {
+        byId("access-name").textContent = node.closest("summary").querySelector("strong").textContent;
+        for (const form of dialog.querySelectorAll("form")) {
+          form.reset();
+          form.elements.user.value = node.dataset.reader;
+          const select = form.querySelector("select");
+          const fields = node.closest("details").querySelectorAll('input[name="'+select.name+'"]');
+          const granted = new Set(Array.from(fields, field => field.value));
+          for (const option of select.options) {
+            option.disabled = granted.has(option.value);
+            option.label = option.text + (option.disabled ? " (허용됨)" : "");
+          }
+        }
+        const scope = dialog.querySelector('input[name="scope"]');
+        if (scope) scope.checked = true;
+      }
+      dialog.showModal();
       if (node.matches(".connect-file")) byId("task-file-select").focus();
     };
   }
@@ -57,7 +75,8 @@ if (drawer) {
   }
   const selected = drawer.querySelector(".branch [aria-current]");
   const active = Array.from(drawer.querySelectorAll("nav > a,.admin-links a")).find(a =>
-    a.href === location.href || (a.pathname === "/archive/tasks" && location.pathname === a.pathname &&
+    a.href === location.href || (a.pathname === "/settings" && location.pathname === a.pathname) ||
+    (a.pathname === "/archive/tasks" && location.pathname === a.pathname &&
       !a.search && !location.search.includes("review=")));
   if (active) active.setAttribute("aria-current","page");
   document.addEventListener("keydown", e => {
@@ -102,6 +121,38 @@ if (drawer) {
     branch.open = (selected && branch.contains(selected)) || preference(key) === "1";
   }
 }
+for (const form of document.querySelectorAll('form[action="/archive/trash"]')) {
+  form.onsubmit = () => confirm(form.elements.kind.value === "folder"
+    ? "이 폴더와 하위 폴더의 모든 문서를 휴지통으로 옮길까요?"
+    : "이 문서를 휴지통으로 옮길까요?");
+}
+for (const form of document.querySelectorAll(".manage form[data-confirm]")) {
+  form.onsubmit = () => confirm(form.dataset.confirm+"\n"+(form.elements.revoke
+    ? "이 토큰을 회수하면 연결된 에이전트가 사용할 수 없습니다. 회수할까요?"
+    : "이 열람 권한을 회수할까요? 다른 경로로 부여한 권한은 유지됩니다."));
+}
+for (const form of document.querySelectorAll('.manage dialog:not(#add-access,#new-token) form')) {
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const notice = form.querySelector("output");
+    const button = form.querySelector("button");
+    button.disabled = true;
+    notice.value = "";
+    try {
+      const res = await fetch(form.getAttribute("action"),{method:"POST",body:new FormData(form)});
+      if (res.status === 409) throw Error("이미 사용 중인 이름입니다. 다른 이름을 입력하세요.");
+      if (!res.ok || !res.redirected) throw Error(await errorText(res));
+      const target = new URL(res.url);
+      const key = ["folder","project","reader"].find(name=>target.searchParams.has(name));
+      if (key) target.hash = key+"-"+target.searchParams.get(key);
+      if (target.href===location.href) location.reload();
+      else location.assign(target);
+    } catch (error) {
+      notice.value = error.message;
+      button.disabled = false;
+    }
+  };
+}
 const upload = byId("upload");
 const sourceTypes = new Set("java kt js jsx ts tsx py css sql xml jsp json yaml yml properties sh gradle vue c h cpp cs go rs html htm md txt diff patch log csv".split(" "));
 const excluded = new Set([".git","node_modules","build","target","dist",".venv","__pycache__"]);
@@ -142,12 +193,12 @@ if (upload) {
     review.hidden = true;
     review.replaceChildren();
     output.value = "";
-    button.disabled = false;
+    button.disabled = mode.value === "folder" ? !(dropped || fields.sources.files.length) : !fields.file.files.length;
     button.textContent = "파일 확인";
   }
   function setMode(value) {
-    reset();
     mode.value = value;
+    reset();
     const many = value === "folder";
     byId("single").hidden = fields.file.disabled = many;
     byId("multiple").hidden = fields.sources.disabled = !many;
@@ -196,11 +247,13 @@ if (upload) {
           await collectDirectory(entry,"",files);
           if (id !== generation) return;
           dropped = files;
+          reset();
           output.value = files.length + "개 파일 선택";
         } catch { output.value = "폴더를 직접 선택하세요."; }
       } else {
         setMode("file");
         fields.file.files = event.dataTransfer.files;
+        reset();
       }
     };
   }
@@ -681,15 +734,54 @@ if (reader) {
   });
 }
 
-const picks = document.querySelector("#toggle-picks");
-if (picks) {
-  picks.hidden = false;
-  picks.onclick = () => {
-    const items = Array.from(picks.form.querySelectorAll("input[type=checkbox]"));
-    const select = items.some(item => !item.checked);
-    items.forEach(item => item.checked = select);
-    picks.textContent = select ? "전체 해제" : "전체 선택";
+const batch = byId("batch-edit");
+if (batch) {
+  const bundle = batch.elements.bundle;
+  const clear = byId("clear-bundle");
+  const rules = Array.from(batch.querySelectorAll("input[aria-controls]"));
+  function syncBatch() {
+    for (const rule of rules) {
+      const group = byId(rule.getAttribute("aria-controls"));
+      group.disabled = group.hidden = !rule.checked;
+    }
+    clear.hidden = !bundle.files.length;
+    bundle.setCustomValidity(bundle.files[0]?.size > Number(bundle.dataset.limit) ? "24MB 이하의 파일을 선택하세요." : "");
+    batch.querySelector(".primary").disabled = clear.hidden && (bundle.required || !rules.some(rule => rule.checked));
+  }
+  clear.onclick = () => {
+    bundle.value = "";
+    syncBatch();
+    bundle.focus();
   };
+  batch.onchange = syncBatch;
+  window.addEventListener("pageshow", syncBatch);
+  syncBatch();
+}
+
+const reviewForm = byId("review-form");
+if (reviewForm) {
+  const toggle = byId("toggle-picks");
+  const total = byId("picked-count");
+  const items = Array.from(reviewForm.querySelectorAll("input[type=checkbox]"));
+  const conflicts = Array.from(reviewForm.querySelectorAll("select[name^=pick_]"));
+  function syncReview() {
+    const checked = items.filter(item => item.checked).length;
+    const count = Number(total.dataset.other) + checked + conflicts.filter(select => select.value).length;
+    total.textContent = count + "개 선택";
+    reviewForm.querySelector(".primary").disabled = !count;
+    if (toggle) toggle.textContent = checked === items.length ? "전체 해제" : "전체 선택";
+  }
+  if (toggle) {
+    toggle.hidden = false;
+    toggle.onclick = () => {
+      const select = items.some(item => !item.checked);
+      items.forEach(item => item.checked = select);
+      syncReview();
+    };
+  }
+  reviewForm.onchange = syncReview;
+  window.addEventListener("pageshow", syncReview);
+  syncReview();
 }
 const capture = document.querySelector("#capture-text");
 if (capture && preview) {

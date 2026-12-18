@@ -14,12 +14,17 @@ ICONS = {
     "split": "M3 4h18v16H3zM13 4v16",
     "upload": "M12 16V3m-5 5 5-5 5 5M3 14v6h18v-6",
     "file": "M5 3h9l5 5v13H5zM14 3v6h5M8 13h8M8 17h6",
+    "download": "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5",
+    "check": "m5 12 4 4 10-10",
+    "next": "m9 5 7 7-7 7",
     "clock": "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l4 2",
     "tasks": "M6 4H4v17h16V4h-3M8 2h8v5H8zM8 13l3 3 5-5",
     "diff": "M4 3h16v18H4zM9 8h6M12 5v6M9 16h6",
     "folder": "M2 5h7l2 2h11v13H2zM2 10h20",
     "project": "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
     "trash": "M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7",
+    "account": "M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2",
+    "key": "M14 13a6 6 0 1 0-3-3l-8 8v3h4v-3h3v-2zM17 7h.01",
     "settings": "M3 6h11m4 0h3M3 18h3m4 0h11M3 12h5m4 0h9M14 4h4v4h-4zM8 10h4v4H8zM6 16h4v4H6z",
     "back": "M20 12H4m7-7-7 7 7 7",
     "lines": "M3 4h18M3 9h18M3 14h18M3 19h18",
@@ -93,6 +98,17 @@ def hidden(name, value):
     return f'<input type="hidden" name="{h(name)}" value="{h(value)}">'
 
 
+def offline_page(title, content):
+    return f"""<!doctype html><html lang="ko"><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>{h(title)}</title><style>
+    body {{margin:auto;max-width:960px;padding:12px 16px;color:#1d2939;font:14px/1.55 system-ui,sans-serif;overflow-wrap:anywhere}}
+    h1 {{margin:0 0 12px;font-size:19px}} dt {{font-weight:600}} dd {{margin:0}}
+    pre {{white-space:pre-wrap;font:inherit;background:#f6f8fb;margin:4px 0 12px;padding:10px;border-radius:6px}}
+    a {{color:#275bdb}} ul {{padding-inline-start:20px}}
+    </style><h1>{h(title)}</h1>{content}</html>"""
+
+
 def login(error=""):
     warning = f'<p role="alert" class="error">{h(error)}</p>' if error else ""
     return layout("로그인", f"""<section class="login"><h1>로그인</h1>{warning}
@@ -119,8 +135,8 @@ def uploader(csrf, folders, active, doc):
       <label>등록 방식<select id="mode"><option value="file">파일 올리기 · HTML, 소스, ZIP</option>
       <option value="folder">폴더 올리기 · 경로 유지</option>{version}</select></label>
       <label>저장 위치<select name="folder" required>{options}</select></label>
-      <label id="single">파일 선택<input name="file" type="file" required></label>
-      <label hidden id="multiple">폴더 선택<input name="sources" type="file" webkitdirectory multiple disabled></label>
+      <label id="single">업로드할 파일 · 최대 24MB<input name="file" type="file" required></label>
+      <label hidden id="multiple">업로드할 폴더 · 최대 500개, 합계 24MB<input name="sources" type="file" webkitdirectory multiple disabled></label>
       <details id="extras"><summary>제목 · 첨부 · 작업 기록</summary><div class="stack">
       <label>제목<input name="title" maxlength="160" placeholder="자동 지정"></label>
       <label>원본 첨부<input name="attachments" type="file" multiple accept=".md,.diff,.patch,.txt,.log,.csv"></label>
@@ -300,20 +316,37 @@ def document_row(d, csrf):
       <a href="/versions/{vid}/original" download>원본 다운로드</a></template></td></tr>"""
 
 
+def file_size(size):
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024**2:
+        return f"{size/1024:.1f} KB"
+    return f"{size/1024**2:.1f} MB"
+
+
 def document(user, csrf, doc, version, versions, files, preview, viewer_origin, folders, notes, actions, pane=False):
-    history = "".join(
-        f'<li><a href="/documents/{doc["id"]}?version={row["id"]}">버전 {row["n"]}</a>'
-        f' <time datetime="{h(row["created"])}Z" data-utc>{h(row["created"])} UTC</time> {h(row["author"])}</li>'
-        for row in versions)
-    assets = "".join(f'<li><a href="/versions/{version["id"]}/file?{urlencode({"name": row["name"]})}">{h(row["name"])}</a></li>'
-                     for row in files)
+    did, vid = doc["id"], version["id"]
+
+    def version_row(row):
+        current = row["id"] == vid
+        selected = ' aria-current="true"' if current else ""
+        latest = '<small>최신</small>' if row["id"] == versions[0]["id"] else ""
+        return f"""<a class="version-row" href="/documents/{did}?version={row["id"]}"{selected}>
+          <strong>버전 {row["n"]}{latest}</strong>
+          <time datetime="{h(row["created"])}Z" data-utc>{h(row["created"])} UTC</time>
+          <span>{h(row["author"])}</span>{icon("check" if current else "next")}</a>"""
+
+    assets = "".join(f"""<a class="asset-row" href="/versions/{vid}/file?{urlencode({"name": row["name"]})}" download>
+        {icon("file")}<span>{h(row["name"])}</span><small>{file_size(row["size"])}</small>
+        <span class="visually-hidden">다운로드</span>{icon("download")}</a>""" for row in files)
+    original = (f'<dt>원본 ZIP</dt><dd><a href="/versions/{vid}/original" download>{h(version["filename"])}</a></dd>'
+                if version["filename"].lower().endswith(".zip") else "")
     edit = f"""<details><summary>제목 또는 폴더 변경</summary><form class="stack" method="post" action="/documents/{doc["id"]}/edit">
       {hidden("csrf", csrf)}<label>제목 <input name="title" required maxlength="160" value="{h(doc["title"])}"></label>
       <label>폴더 <select name="folder">{''.join(f'<option value="{f["id"]}" {"selected" if f["id"] == doc["folder_id"] else ""}>{h(f["path"] or "최상위")}</option>' for f in folders if f["project_id"] == doc["project_id"])}</select></label>
       <button>저장</button></form></details>""" if user["admin"] else ""
-    work_log = '<section class="resume"><h2>이 버전의 작업 기록</h2>' + "".join(map(record, notes)) + "</section>" if notes else ""
+    work_log = '<section class="version-log"><h2>이 버전의 작업 기록</h2>' + "".join(map(record, notes)) + "</section>" if notes else ""
     actions, source = actions
-    did, vid = doc["id"], version["id"]
     tools = f"""
       <dialog id="tools" aria-label="문서 관리">
       <div class="section-head"><h2>문서 관리</h2><button data-close aria-label="닫기">×</button></div>
@@ -344,11 +377,21 @@ def document(user, csrf, doc, version, versions, files, preview, viewer_origin, 
     panels = f"""<div class="doc-tabs">{tabs}<a href="/archive/editor?version={vid}">편집·비교</a></div>
       <div data-panel="body">{body}</div>
       <pre class="source" data-panel="source" data-src="/versions/{vid}/source" hidden></pre>
-      <section data-panel="versions" hidden><h2>버전 이력</h2><ul>{history}</ul></section>
-      <section data-panel="details" hidden><h2>{h(doc["title"])}</h2>
-      {breadcrumbs(doc["project_id"],doc["project"],doc["path"],folders)}
-      <p>{h(version["filename"])} · v{version["n"]} · {h(version["author"])}</p>
-      <h2>파일 목록</h2><ul>{assets}</ul>{work_log}</section>"""
+      <section data-panel="versions" aria-label="버전 이력" hidden>
+        <div class="version-row panel-heading"><span>버전 ({len(versions)})</span><span>등록일시</span><span>작성자</span></div>
+        {"".join(map(version_row,versions))}
+      </section>
+      <section data-panel="details" aria-label="상세 정보" hidden>
+        <dl class="doc-meta">
+          <dt>문서명</dt><dd><strong>{h(doc["title"])}</strong></dd>
+          <dt>위치</dt><dd>{breadcrumbs(doc["project_id"],doc["project"],doc["path"],folders)}</dd>
+          <dt>버전</dt><dd>v{version["n"]}</dd>
+          <dt>작성자</dt><dd>{h(version["author"])}</dd>
+          <dt>등록일시</dt><dd><time datetime="{h(version["created"])}Z" data-utc>{h(version["created"])} UTC</time></dd>
+          {original}
+        </dl>
+        <h2 class="panel-heading">파일 목록 ({len(files)})</h2>{assets}{work_log}
+      </section>"""
     if pane:
         return f"""<div class="pane-head"><button id="close-pane" aria-label="목록으로 돌아가기">{icon("back")}</button>
           <strong class="filename">{h(doc["title"])}</strong>
@@ -358,45 +401,114 @@ def document(user, csrf, doc, version, versions, files, preview, viewer_origin, 
                   user, csrf, folders=folders, active=doc["folder_id"], doc=doc, reader=True)
 
 
-def settings(user, csrf, projects, readers, grants, tokens, folders, scoped):
+def settings(user, csrf, projects, readers, grants, tokens, folders, scoped, params):
+    tab = params.get("tab")
+    tabs = {"projects":("프로젝트",projects), "accounts":("계정·권한",readers), "tokens":("MCP 토큰",tokens)}
+    if tab not in tabs:
+        tab = "projects"
+    links = ""
+    for key, (label, items) in tabs.items():
+        url = "/settings" if key=="projects" else "/settings?tab="+key
+        current = ' aria-current="page"' if key==tab else ""
+        links += f'<a href="{url}"{current}>{label}<small>{len(items)}</small></a>'
+
+    def dialog(key, title, content):
+        return f"""<dialog id="{key}" aria-labelledby="{key}-label">
+          <div class="section-head"><h2 id="{key}-label">{title}</h2>
+          <button type="button" data-close aria-label="닫기">×</button></div>{content}</dialog>"""
+
+    def form(path, inputs, submit):
+        return f"""<form class="stack" action="{path}" method="post">{hidden("csrf",csrf)}{inputs}
+          <output role="alert"></output><button class="primary">{submit}</button></form>"""
+
+    def revoke(path, inputs, target, label):
+        return f"""<form action="{path}" method="post" data-confirm="{h(target)}">
+          {hidden("csrf",csrf)}{inputs}<button aria-label="{h(target)} {label}">회수</button></form>"""
+
     options = "".join(f'<option value="{p["id"]}">{h(p["name"])}</option>' for p in projects)
-    folder = f"""<section><h2>폴더 만들기</h2><form class="stack" action="/folder" method="post">
-    {hidden("csrf", csrf)}<label>프로젝트 <select name="project" required>{options}</select></label>
-    <label>폴더 경로 <input name="path" required placeholder="01 작업 기록"></label><button class="primary">폴더 만들기</button>
-    </form></section>""" if options else ""
-    people = "".join(f'<option value="{reader["id"]}">{h(reader["name"])}</option>' for reader in readers)
-    add = f"""<form class="stack" action="/settings/access" method="post">{hidden("csrf", csrf)}{hidden("action","grant")}
-    <label>계정 <select name="user" required>{people}</select></label>
-    <label>프로젝트 <select name="project" required>{options}</select></label>
-    <button>열람 허용</button></form>""" if people and options else ""
-    entries = "".join(f"""<li><form class="links" action="/settings/access" method="post">
-    {hidden("csrf", csrf)}{hidden("action","revoke")}{hidden("user", g["user_id"])}{hidden("project", g["project_id"])}
-    <span>{h(g["user"])} / {h(g["project"])}</span><button>열람 권한 회수</button></form></li>""" for g in grants)
-    access = f"""<section><h2>읽기 전용 계정</h2><form class="stack" action="/settings/users" method="post">
-    {hidden("csrf", csrf)}<label>계정 이름 <input name="name" required maxlength="120" autocomplete="off"></label>
-    <label>초기 비밀번호 <input name="password" type="password" required minlength="12" maxlength="512" autocomplete="new-password"></label>
-    <button class="primary">계정 만들기</button></form></section>
-    <section><h2>프로젝트 열람 권한</h2>{add}{f'<ul>{entries}</ul>' if entries else '<p>등록된 열람 권한이 없습니다.</p>'}</section>"""
-    choices = "".join(f'<option value="{f["id"]}">{h(f["project"])} / {h(f["path"])}</option>' for f in folders if f["path"])
-    if people:
-        access += '<section><h2>폴더별 열람 권한</h2><p>하위 폴더도 포함됩니다. 폴더만 공유하려면 해당 계정의 프로젝트 전체 권한을 회수하세요. 두 권한은 독립적으로 유지됩니다.</p>'
-        if choices:
-            access += f"""<form class="stack" action="/settings/folder-access" method="post">
-            {hidden("csrf",csrf)}{hidden("action","grant")}<label>계정<select name="user">{people}</select></label>
-            <label>공유 폴더<select name="folder">{choices}</select></label><button>폴더 열람 허용</button></form>"""
-        for grant in scoped:
-            access += f"""<form class="toolbar" action="/settings/folder-access" method="post">{hidden("csrf",csrf)}
-            {hidden("action","revoke")}{hidden("user",grant["user_id"])}{hidden("folder",grant["folder_id"])}
-            {h(grant["user"])} / {h(grant["project"])} / {h(grant["path"])}<button>폴더 권한 회수</button></form>"""
-        access += '</section>'
-    agents = "".join(f"""<li><form method="post" class="links" action="/settings/token">
-    {hidden("csrf", csrf)}{hidden("name", token["name"])}{hidden("revoke", "1")}
-    {h(token["name"])} / {h(token["project"])} <button>토큰 회수</button></form></li>""" for token in tokens)
-    if options:
-        access += f"""<section><h2>MCP 에이전트</h2><form class="stack" action="/settings/token" method="post">
-        {hidden("csrf", csrf)}<label>에이전트 이름<input name="name" required maxlength="100"></label>
-        <label>허용 프로젝트<select name="project">{options}</select></label><button>토큰 발급</button></form><ul>{agents}</ul></section>"""
-    return layout("프로젝트 관리", f"""<div class="settings"><a href="/">문서함으로</a><h1>프로젝트 관리</h1>
-    <section><h2>프로젝트 만들기</h2><form class="stack" action="/project" method="post">
-    {hidden("csrf", csrf)}<label>프로젝트 이름 <input name="name" maxlength="120" required></label>
-    <button class="primary">프로젝트 만들기</button></form></section>{folder}{access}</div>""", user, csrf, folders=folders)
+    rows, dialogs = [], []
+    if tab == "projects":
+        action = '<button class="primary" data-dialog="new-project">＋ 프로젝트</button>'
+        dialogs.append(dialog("new-project","프로젝트 만들기",form("/project",
+            hidden("settings",1)+'<label>프로젝트 이름<input name="name" required maxlength="120" autofocus></label>',"프로젝트 만들기")))
+        empty = "아직 프로젝트가 없습니다. 새 프로젝트를 만들어 문서와 폴더를 정리하세요."
+        groups = {}
+        for f in folders:
+            if f["path"]:
+                groups.setdefault(f["project_id"],[]).append(f)
+        for project in projects:
+            pid, name = project["id"], h(project["name"])
+            children = groups.get(pid,[])
+            parents = "".join(f'<option value="{f["id"]}">{h(f["path"])}</option>' for f in children)
+            paths = "".join(f'<a id="folder-{f["id"]}" href="{folder_url(pid,f["id"])}">{icon("folder")}{h(f["path"])}</a>' for f in children)
+            opened = " open" if params.get("project")==str(pid) else ""
+            rows.append(f"""<details class="manage-row" id="project-{pid}"{opened}>
+              <summary>{icon("project")}<strong>{name}</strong><small>폴더 {len(children)}개</small>
+              <button data-dialog="add-folder-{pid}" aria-label="{name} 폴더 만들기">＋ 폴더</button></summary>
+              <div class="manage-folders"><a href="/?project={pid}">{icon("file")}프로젝트 문서 보기</a>{paths}</div>
+              </details>""")
+            dialogs.append(dialog(f"add-folder-{pid}","폴더 만들기",form("/folder",f"""
+              {hidden("project",pid)}{hidden("settings",1)}<p>프로젝트 <strong>{name}</strong></p>
+              <label>상위 폴더<select name="parent"><option value="">최상위</option>{parents}</select></label>
+              <label>폴더 이름<input name="path" required maxlength="400" autofocus placeholder="예) 작업 기록"></label>""","폴더 만들기")))
+    elif tab == "accounts":
+        action = '<button class="primary" data-dialog="new-reader">＋ 계정</button>'
+        empty = "계정을 만든 뒤 열람할 프로젝트나 폴더를 지정하세요."
+        dialogs.append(dialog("new-reader","읽기 전용 계정 만들기",form("/settings/users","""
+          <label>계정 이름<input name="name" required maxlength="120" autocomplete="off" autofocus></label>
+          <label>초기 비밀번호<input name="password" type="password" required minlength="12" maxlength="512"
+            autocomplete="new-password" placeholder="12자 이상"></label>
+          <p>처음에는 열람 권한이 없습니다. 계정을 만든 뒤 공유할 범위를 선택하세요.</p>""","계정 만들기")))
+        permissions = {}
+        for group, field, path in ((grants,"project","/settings/access"),(scoped,"folder","/settings/folder-access")):
+            for g in group:
+                uid = g["user_id"]
+                scope = g["project"]+" / "+(g["path"] if field=="folder" else "프로젝트 전체")
+                inputs = hidden("user",uid)+hidden("action","revoke")+hidden(field,g[field+"_id"])
+                remove = revoke(path,inputs,f'{g["user"]} · {scope}',"열람 권한 회수")
+                permissions.setdefault(uid,[]).append(f'<div class="permission">{icon(field)}<span>{h(scope)}</span>{remove}</div>')
+        for person in readers:
+            uid, name = person["id"], h(person["name"])
+            rights = permissions.get(uid,[])
+            status = f"권한 {len(rights)}건" if rights else "권한 없음"
+            add = f'<button data-dialog="add-access" data-reader="{uid}" aria-label="{name} 권한 추가">권한 추가</button>' if projects else ""
+            opened = " open" if params.get("reader")==str(uid) else ""
+            rows.append(f"""<details class="manage-row" id="reader-{uid}"{opened}>
+              <summary>{icon("account")}<strong>{name}</strong><small>{status}</small>{add}</summary>
+              {"".join(rights) or '<p>아직 열람할 수 있는 문서가 없습니다.</p>'}</details>""")
+        if projects and readers:
+            choices = "".join(f'<option value="{f["id"]}">{h(f["project"])} / {h(f["path"])}</option>' for f in folders if f["path"])
+            def grant(field, path, label, items, hint):
+                return form(path,f"""{hidden("user","")}{hidden("action","grant")}
+                  <label>{label}<select name="{field}" required><option value="">선택하세요</option>{items}</select></label>
+                  <p>{hint}</p>""","열람 허용")
+            content = '<p><strong id="access-name"></strong> 계정에 허용할 범위를 선택하세요.</p>'
+            if choices:
+                content += """<div class="scope-choice"><label><input type="radio" name="scope" value="folder" checked>폴더만</label>
+                  <label><input type="radio" name="scope" value="project">프로젝트 전체</label></div>"""
+                content += grant("folder","/settings/folder-access","공유 폴더",choices,"하위 폴더도 포함됩니다. 기존 프로젝트 전체 권한은 유지됩니다.")
+            content += grant("project","/settings/access","프로젝트 전체",options,"이 프로젝트의 모든 폴더와 작업을 열람할 수 있습니다.")
+            dialogs.append(dialog("add-access","열람 권한 추가",content))
+        elif not projects:
+            rows.append('<p>열람 권한을 지정하려면 먼저 <a href="/settings">프로젝트를 만드세요.</a></p>')
+    else:
+        action = ""
+        empty = "발급한 토큰이 없습니다."
+        if projects:
+            action = '<button class="primary" data-dialog="new-token">＋ 토큰 발급</button>'
+            dialogs.append(dialog("new-token","MCP 토큰 발급",form("/settings/token",f"""
+              <label>에이전트 이름<input name="name" required maxlength="100" autofocus></label>
+              <label>허용 프로젝트<select name="project" required><option value="">선택하세요</option>{options}</select></label>
+              <p>선택한 프로젝트에 문서를 등록할 수 있습니다. 토큰은 한 번만 표시됩니다.</p>""","토큰 발급")))
+        else:
+            empty = "토큰을 발급하려면 먼저 프로젝트를 만드세요."
+        for token in tokens:
+            inputs = hidden("name",token["name"])+hidden("revoke","1")
+            remove = revoke("/settings/token", inputs, token["name"]+" · "+token["project"],"토큰 회수")
+            rows.append(f"""<div class="token-row">{icon("key")}<strong>{h(token["name"])}</strong>
+              <span>{h(token["project"])}</span>{remove}</div>""")
+    return layout("프로젝트 및 권한",f"""<div class="manage">
+      <div class="manage-head"><a href="/" aria-label="문서함으로">{icon("back")}</a><h1>프로젝트 및 권한</h1>{action}</div>
+      <nav aria-label="관리 메뉴">{links}</nav>
+      {"".join(rows) or f'<p>{empty}</p>'}{"".join(dialogs)}
+      </div>""",user,csrf,folders=folders)

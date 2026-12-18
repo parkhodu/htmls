@@ -96,7 +96,9 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("text/plain", call("/versions/1/source", cookie=self.owner)[1]["Content-Type"])
         status, _, archive = call("/projects/1/resume", cookie=self.owner)
         with zipfile.ZipFile(io.BytesIO(archive)) as package:
-            self.assertIn("재시도", package.read("이어하기.html").decode())
+            resume = package.read("이어하기.html").decode()
+            self.assertIn("재시도", resume)
+            self.assertIn('name="viewport"', resume)
             self.assertIn("files/new.html", package.namelist())
 
     def test_access_applies_to_search_download_and_writes(self):
@@ -180,13 +182,35 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(call("/logout", "POST", logout, "application/x-www-form-urlencoded", self.owner)[0], 303)
             self.assertEqual(call(preview, viewer=True, cookie=self.owner)[0], 403)
 
+    def test_settings_separate_scopes_and_return_to_reader(self):
+        projects = call("/settings",cookie=self.owner)[2].decode()
+        self.assertIn('href="/?project=1&amp;folder=2"',projects)
+        self.assertNotIn('action="/settings/token"',projects)
+        self.assertNotIn('name="password"',projects)
+        project = self.archive_post("/project",name="Review",settings=1)
+        self.assertEqual(project[1]["Location"],"/settings?project=3")
+        folder = self.archive_post("/folder",project=3,path="자료",settings=1)
+        self.assertEqual(folder[1]["Location"],"/settings?project=3&folder=5")
+        self.assertIn('id="project-3" open',call(folder[1]["Location"],cookie=self.owner)[2].decode())
+        result = self.archive_post("/settings/folder-access",user=2,folder=2,action="grant")
+        self.assertEqual(result[1]["Location"],"/settings?tab=accounts&reader=2#reader-2")
+        accounts = call(result[1]["Location"],cookie=self.owner)[2].decode()
+        self.assertIn('id="reader-2" open',accounts)
+        self.assertIn('01 작업 기록',accounts)
+        self.assertIn('프로젝트 전체',accounts)
+        self.assertNotIn('test agent',accounts)
+        tokens = call("/settings?tab=tokens",cookie=self.owner)[2].decode()
+        self.assertIn('test agent',tokens)
+        self.assertNotIn('test-only-token',tokens)
+        self.assertEqual(call("/settings?tab=accounts",cookie=self.login("reader")[0])[0],404)
+
     def test_admin_can_create_reader_and_grant_and_revoke_project_access(self):
         def update(path, **values):
             return call(path, "POST", urlencode({"csrf": self.csrf, **values}).encode(),
                         "application/x-www-form-urlencoded", self.owner)[0]
 
         self.assertEqual(update("/settings/users", name="colleague", password="test-only-password"), 303)
-        self.assertIn("읽기 전용 계정", call("/settings", cookie=self.owner)[2].decode())
+        self.assertIn("읽기 전용 계정", call("/settings?tab=accounts", cookie=self.owner)[2].decode())
         self.assertEqual(self.browser_upload("private.html", b"<title>Restricted</title>")[0], 303)
         account, _ = self.login("colleague")
         self.assertEqual(call("/documents/1", cookie=account)[0], 404)
@@ -239,6 +263,17 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("<iframe",code)
         self.assertEqual(call(url+"&version=2",cookie=self.owner)[0],404)
 
+    def test_document_panels_show_selected_version_files(self):
+        self.browser_upload("Old.html",b"before")
+        self.browser_upload("New.html",b"after",document=1)
+        for suffix in ("","&pane=1"):
+            page = call("/documents/1?version=1"+suffix,cookie=self.owner)[2].decode()
+            self.assertIn('href="/documents/1?version=1" aria-current="true"',page)
+            self.assertIn('href="/documents/1?version=2"',page)
+            self.assertIn('href="/versions/1/file?name=Old.html"',page)
+            self.assertIn('6 B',page)
+            self.assertNotIn('file?name=New.html',page)
+
     def test_task_detail_actions(self):
         self.archive_post("/archive/task",project=1,title="Masking",instructions="check <tag>")
         page = call("/archive/tasks?task=1",cookie=self.owner)[2].decode()
@@ -247,6 +282,11 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('파일 연결',page)
         self.assertIn("check &lt;tag&gt;",page)
         self.assertNotIn("연결 버전 이후 변경 · 0건",page)
+        download = call("/archive/tasks?task=1&export=1",cookie=self.owner)
+        with zipfile.ZipFile(io.BytesIO(download[2])) as package:
+            guide = package.read("guide.html").decode()
+            self.assertIn('name="viewport"',guide)
+            self.assertIn("check &lt;tag&gt;",guide)
         with database() as con:
             con.execute("INSERT INTO grants VALUES(2,1)")
         page = call("/archive/tasks?task=1",cookie=self.login("reader")[0])[2].decode()
@@ -370,6 +410,24 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(status,200,page[:900])
         self.review_page = page.decode()
         return {k:html.unescape(v) for k,v in re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"',page.decode())}
+
+    def test_batch_tools_show_requirements_and_review_selection(self):
+        self.task_pair()
+        self.archive_post("/archive/task",project=1,title="Empty")
+        empty = call("/archive/tasks?task=2",cookie=self.owner)[2].decode()
+        self.assertIn("새 파일을 추가하는 패치",empty)
+        self.assertIn('name="bundle" required',empty)
+        page = call("/archive/tasks?task=1",cookie=self.owner)[2].decode()
+        self.assertIn('name="bundle" accept=',page)
+        self.assertIn('name="java_only"',page)
+        self.proposed(old="src/main",new="src/next")
+        self.assertIn('id="picked-count"',self.review_page)
+        self.assertIn('name="pick_1"',self.review_page)
+
+        self.archive_post("/archive/trash",kind="doc",item=1)
+        partial = call("/archive/tasks?task=1",cookie=self.owner)[2].decode()
+        self.assertIn("휴지통에서 연결 파일을 복원",partial)
+        self.assertNotIn('id="batch-edit"',partial)
 
     def test_patch_review_selective_save_and_conflict(self):
         self.task_pair()

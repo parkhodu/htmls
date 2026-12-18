@@ -6,7 +6,7 @@ import secrets
 import zipfile
 from pathlib import PurePosixPath
 
-from pages import h, hidden, index_status, layout
+from pages import h, hidden, index_status, layout, offline_page
 from storage import LIMIT, SOURCE_TYPES, ensure_folder, safe_name, text, upload
 
 STATES = ("준비", "작업 중", "검증 대기", "검증 완료", "완료", "보류", "오류 발생")
@@ -17,7 +17,7 @@ def pending_tasks(con, user):
     rows = con.execute("""SELECT t.id,t.title,t.status,p.name FROM tasks t JOIN projects p ON p.id=t.project_id
         WHERE t.status<>'완료' AND (? OR p.id IN (SELECT project_id FROM grants WHERE user_id=?))
         ORDER BY t.updated DESC,t.id DESC LIMIT 5""",(user["admin"],user["id"]))
-    items = "".join(f'<li><a href="/archive/tasks?task={r["id"]}">{h(r["title"])}</a> / {h(r["name"])} / {r["status"]}</li>' for r in rows)
+    items = "".join(f'<li><a href="/archive/tasks?task={r["id"]}"><strong>{h(r["title"])}</strong><small>{h(r["name"])} · {r["status"]}</small></a></li>' for r in rows)
     return (f'<button data-dialog="pending">진행 중인 작업</button><dialog id="pending"><div class="section-head">'
             f'<h2>진행 중인 작업</h2><button data-close aria-label="닫기">×</button></div><ul>{items}</ul></dialog>') if items else ""
 
@@ -43,7 +43,7 @@ def document_actions(con, user, csrf, doc, ver):
     vid = ver["id"]
     action = f'<a href="/archive/editor?version={vid}">소스 편집 및 비교</a>' + star
     if user["admin"]:
-        action += f"""<details><summary>태그 편집</summary><form action="/archive/tags" method="post">
+        action += f"""<details><summary>태그 편집</summary><form class="links" action="/archive/tags" method="post">
         {hidden("csrf",csrf)}{hidden("document",did)}<input name="tags" aria-label="태그" value="{h(labels)}" maxlength="300">
         <button>저장</button></form></details>"""
         action += f"""<details><summary>버전 메모</summary><form class="stack" method="post" action="/note">
@@ -433,7 +433,7 @@ def progress_panel(con, task, before=None):
     return '<section class="task-progress"><h2>최근 작업 기록</h2>' + body + '</section>' if body else ""
 
 
-def task_header(task,csrf,admin):
+def task_header(task,csrf,admin,available):
     tid = task["id"]
     log = actions = ""
     if admin:
@@ -446,7 +446,7 @@ def task_header(task,csrf,admin):
             <label>작업 내용<textarea name="done" required rows="4" maxlength="4000" autofocus></textarea></label>
             <label>다음 할 일<textarea name="next" rows="3" maxlength="4000"></textarea></label>
             <button class="primary">기록 저장</button></form></dialog>"""
-    download = f'<a class="task-download" href="?task={tid}&amp;export=1">반입용 ZIP 다운로드</a>'
+    download = f'<a class="task-download" href="?task={tid}&amp;export=1">반입용 ZIP 다운로드</a>' if available else ""
     return f"""<article class="document task-detail">
         <div class="task-top"><a href="/archive/tasks">← 작업 목록</a><span>{h(task["status"])}</span></div>
         <div class="task-title"><h1>{h(task["title"])}</h1><div class="task-actions">{download}{actions}</div></div>{log}"""
@@ -491,8 +491,9 @@ def export(con, task, files, *, delta=False):
             archive.writestr("resume.txt", f"{latest['created']} UTC · {latest['status']}\n작업 내용\n{latest['done']}\n\n다음 할 일\n{latest['next']}\n")
         archive.writestr("manifest.json", json.dumps({"task":task["id"],"files":manifest}, ensure_ascii=False,indent=2))
         archive.writestr("changes.diff", "\n".join(changes) + "\n")
-        for target, key in (("guide","instructions"), ("checklist","checklist")):
-            archive.writestr(target+".html", f'<!doctype html><meta charset="utf-8"><h1>{h(task["title"])}</h1><pre>{h(task[key])}</pre>')
+        for target, key, label in (("guide","instructions","작업 순서"), ("checklist","checklist","체크리스트")):
+            body = f'<pre>{h(task[key])}</pre>' if task[key] else '<p>등록된 내용이 없습니다.</p>'
+            archive.writestr(target+".html", offline_page(f"{task['title']} · {label}", body))
     suffix = "-changes" if delta else ""
     return attachment(out.getvalue(), f'task-{task["id"]}{suffix}.zip')
 
@@ -501,16 +502,18 @@ def screen(con, path, params, user, csrf, projects, folders):
     from app import find, number, project_allowed, response
     if path == "/archive/editor":
         return response(editor(con,user,csrf,params,folders))
-    content = '<article class="document"><a href="/">문서함으로</a>'
+    content = '<article class="document trash-list"><a href="/">← 문서함으로</a>'
     if path == "/archive/trash" and user["admin"]:
         title = "휴지통"
         content += "<h1>휴지통</h1><p>삭제한 항목은 30일간 보관합니다.</p>"
         groups = con.execute("""SELECT t.batch,t.deleted,group_concat(coalesce(f.path,d.title),', ') names
             FROM trash t LEFT JOIN folders f ON t.kind='folder' AND f.id=t.item
-            LEFT JOIN documents d ON t.kind='doc' AND d.id=t.item GROUP BY t.batch ORDER BY t.deleted DESC""")
+            LEFT JOIN documents d ON t.kind='doc' AND d.id=t.item GROUP BY t.batch ORDER BY t.deleted DESC""").fetchall()
+        if not groups:
+            content += '<p class="empty">휴지통이 비어 있습니다.</p>'
         for group in groups:
             restore = post("/archive/recover", csrf, "복원", batch=group["batch"])
-            content += f'<div class="links toolbar">{h(group["names"])} {h(group["deleted"])} UTC {restore}</div>'
+            content += f'<div class="trash-row"><strong>{h(group["names"])}</strong><time data-utc datetime="{h(group["deleted"])}Z">{h(group["deleted"])} UTC</time>{restore}</div>'
     elif path == "/archive/tasks" and params.get("task"):
         task = find(con,"SELECT * FROM tasks WHERE id=?", (number(params["task"]),))
         pid = task["project_id"]
@@ -521,22 +524,27 @@ def screen(con, path, params, user, csrf, projects, folders):
         files = task_files(con,tid)
         delta = params.get("export") == "changes"
         changed = changed_files(con, tid) if delta or not params.get("export") else []
+        total = con.execute("SELECT count(*) FROM task_versions WHERE task=?", (tid,)).fetchone()[0]
         if params.get("export"):
-            total = con.execute("SELECT count(*) FROM task_versions WHERE task=?", (tid,)).fetchone()[0]
             if len(files) != total:
                 raise ValueError("휴지통에 있는 문서를 먼저 복원하세요.")
             if delta:
                 validate_delta(con, tid, files, changed, params)
                 return export(con, task, changed, delta=True)
             return export(con,task,files)
-        content = task_header(task,csrf,user["admin"])
+        available = total == len(files)
+        content = task_header(task,csrf,user["admin"],available)
+        if not available:
+            restore = '<a href="/archive/trash">휴지통에서 연결 파일을 복원</a>하세요.' if user["admin"] else "관리자에게 연결 파일 복원을 요청하세요."
+            content += f'<p>일괄 변경과 ZIP 다운로드를 사용하려면 {restore}</p>'
         content += progress_panel(con, task, number(params["before"]) if params.get("before") else None)
         if changed:
             content += f'<section><h2>연결 버전 이후 변경 · {len(changed)}건</h2><div class="task-actions">'
-            revision = revision_key(files, changed)
-            content += f'<a class="toolbar" href="?task={tid}&amp;export=changes&amp;revision={revision}">수정본 ZIP 다운로드</a>'
-            if user["admin"]:
-                content += post("/archive/continue", csrf, "수정본을 기준으로 후속 작업 만들기", task=tid, revision=revision)
+            if available:
+                revision = revision_key(files, changed)
+                content += f'<a class="toolbar" href="?task={tid}&amp;export=changes&amp;revision={revision}">수정본 ZIP 다운로드</a>'
+                if user["admin"]:
+                    content += post("/archive/continue", csrf, "수정본을 기준으로 후속 작업 만들기", task=tid, revision=revision)
             content += "</div>"
             for row in changed:
                 name = "/".join(filter(None, (row["path"],row["filename"])))
@@ -557,7 +565,8 @@ def screen(con, path, params, user, csrf, projects, folders):
                 content += f'<details><summary>{label}</summary><pre>{h(task[key])}</pre></details>'
         if user["admin"]:
             from workbench import panel
-            content += panel(tid,csrf)
+            if available:
+                content += panel(tid,csrf,len(files))
             options = "".join(f'<option {"selected" if task["status"]==s else ""}>{s}</option>' for s in STATES)
             choices = con.execute("""SELECT v.id,v.n,v.filename,f.path FROM versions v JOIN documents d ON d.id=v.document_id
                 JOIN folders f ON f.id=d.folder_id WHERE f.project_id=? AND d.id NOT IN (SELECT item FROM trash WHERE kind='doc')
@@ -590,9 +599,9 @@ def screen(con, path, params, user, csrf, projects, folders):
         if user["admin"] and projects:
             choices = "".join(f'<option value="{p["id"]}">{h(p["name"])}</option>' for p in projects)
             content += f"""<button class="primary" data-dialog="new-task">＋ 새 작업</button>
-            <dialog id="new-task"><div class="section-head"><h2>새 작업</h2><button data-close>닫기</button></div>
+            <dialog id="new-task"><div class="section-head"><h2>새 작업</h2><button data-close aria-label="닫기">×</button></div>
             <form class="stack" action="/archive/task" method="post">{hidden("csrf",csrf)}
-            <select name="project" aria-label="프로젝트">{choices}</select><input name="title" required placeholder="새 작업명">
+            <label>프로젝트<select name="project">{choices}</select></label><label>작업명<input name="title" required autofocus placeholder="새 작업명"></label>
             <button class="primary">작업 만들기</button></form></dialog>"""
         content += '</div></div>'
         if review:

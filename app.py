@@ -175,7 +175,7 @@ def bundle(con, project_id):
                 if row["name"] != v["entry"]:
                     summary += f'<li><a href="files/{quote(row["name"])}">{esc(row["name"])}</a></li>'
             summary += "</ul>"
-        output.writestr("이어하기.html", '<!doctype html><html lang="ko"><meta charset="utf-8"><title>작업 재개</title><h1>작업 재개</h1>' + summary)
+        output.writestr("이어하기.html", pages.offline_page("작업 재개", summary))
     return attachment(archive.getvalue(), "작업-재개.zip")
 
 
@@ -382,6 +382,8 @@ def app_route(env, con):
                     raise ValueError("프로젝트 이름을 입력하세요.")
                 pid = con.execute("INSERT INTO projects(name) VALUES(?)", (name,)).lastrowid
                 con.execute("INSERT INTO folders(project_id,path) VALUES(?, '')", (pid,))
+                if values.get("settings"):
+                    return go(f"/settings?project={pid}")
                 return go(f"/?project={pid}")
             pid = number(values.get("project"))
             find(con, "SELECT id FROM projects WHERE id=?", (pid,))
@@ -397,6 +399,8 @@ def app_route(env, con):
             folder_id = ensure_folder(con, pid, folder_path)
             if con.execute("SELECT 1 FROM trash WHERE kind='folder' AND item=?", (folder_id,)).fetchone():
                 raise ValueError("같은 이름의 폴더를 휴지통에서 복원하세요.")
+            if values.get("settings"):
+                return go(f"/settings?project={pid}&folder={folder_id}")
             return go(f"/?project={pid}&folder={folder_id}")
         if path == "/settings/token":
             name = values.get("name", "").strip()
@@ -404,19 +408,19 @@ def app_route(env, con):
                 raise ValueError("에이전트 이름을 확인하세요.")
             if values.get("revoke"):
                 con.execute("DELETE FROM tokens WHERE name=?", (name,))
-                return go("/settings")
+                return go("/settings?tab=tokens")
             pid = number(values.get("project"))
             find(con,"SELECT id FROM projects WHERE id=?", (pid,))
             token = secrets.token_urlsafe(36)
             con.execute("INSERT INTO tokens VALUES(?,?,?)", (digest(token),name,pid))
-            return response(pages.layout("토큰 발급", f'<article class="document"><h1>토큰 발급</h1><p>이 화면에서 한 번만 표시됩니다. 에이전트의 DOCS_AGENT_TOKEN에 저장하세요.</p><pre class="source">{token}</pre><a href="/settings">관리로 돌아가기</a></article>', user, csrf, folders=folders))
+            return response(pages.layout("토큰 발급", f'<article class="document token-result"><h1>토큰 발급</h1><p>이 화면에서 한 번만 표시됩니다. 에이전트의 DOCS_AGENT_TOKEN에 저장하세요.</p><pre class="source">{token}</pre><a href="/settings?tab=tokens">MCP 토큰 목록으로</a></article>', user, csrf, folders=folders))
         if path == "/settings/users":
             name = values.get("name", "").strip()
             password = values.get("password", "")
             if not name or len(name) > 120 or not 12 <= len(password) <= 512:
                 raise ValueError("계정 이름과 12자 이상의 비밀번호를 입력하세요.")
-            con.execute("INSERT INTO users(name,password,admin) VALUES(?,?,0)", (name, password_hash(password)))
-            return go("/settings")
+            uid = con.execute("INSERT INTO users(name,password,admin) VALUES(?,?,0)", (name, password_hash(password))).lastrowid
+            return go(f"/settings?tab=accounts&reader={uid}#reader-{uid}")
         if path == "/settings/folder-access":
             uid, fid = number(values.get("user")), number(values.get("folder"))
             find(con,"SELECT id FROM users WHERE id=? AND admin=0",(uid,))
@@ -428,7 +432,7 @@ def app_route(env, con):
                 con.execute("DELETE FROM folder_grants WHERE user_id=? AND folder_id=?", (uid,fid))
             else:
                 raise ValueError("권한 변경 요청을 확인하세요.")
-            return go("/settings")
+            return go(f"/settings?tab=accounts&reader={uid}#reader-{uid}")
         if path == "/settings/access":
             uid = number(values.get("user"))
             pid = number(values.get("project"))
@@ -441,7 +445,7 @@ def app_route(env, con):
                 con.execute("DELETE FROM grants WHERE user_id=? AND project_id=?", (uid, pid))
             else:
                 raise ValueError("권한 변경 요청을 확인하세요.")
-            return go("/settings")
+            return go(f"/settings?tab=accounts&reader={uid}#reader-{uid}")
         if path == "/note":
             pid = number(values.get("project"))
             project_allowed(con, user, pid)
@@ -503,7 +507,7 @@ def app_route(env, con):
         tokens = con.execute("SELECT t.name,p.name project FROM tokens t JOIN projects p ON p.id=t.project_id ORDER BY t.name").fetchall()
         scoped = con.execute("""SELECT g.*,u.name user,p.name project,f.path FROM folder_grants g
             JOIN users u ON g.user_id=u.id JOIN folders f ON g.folder_id=f.id JOIN projects p ON f.project_id=p.id""")
-        return response(pages.settings(user, csrf, projects, readers, grants, tokens, folders, scoped))
+        return response(pages.settings(user, csrf, projects, readers, grants, tokens, folders, scoped, params))
     if path == "/":
         project = find(con, "SELECT * FROM projects WHERE id=?", (number(params["project"]),)) if "project" in params else None
         folder = find(con, "SELECT * FROM folders WHERE id=?", (number(params["folder"]),)) if "folder" in params else None
@@ -545,7 +549,7 @@ def app_route(env, con):
             raise WebError(404, "버전을 찾을 수 없습니다.")
         con.execute("INSERT OR REPLACE INTO views(user,doc,opened) VALUES(?,?,strftime('%Y-%m-%d %H:%M:%f','now'))",
                     (user["id"],doc["id"]))
-        files = con.execute("SELECT name FROM assets WHERE version_id=? ORDER BY name", (selected,)).fetchall()
+        files = con.execute("SELECT name,length(data) AS size FROM assets WHERE version_id=? ORDER BY name", (selected,)).fetchall()
         expires = int(time.time()) + 30 * 60
         scope = f"{selected}.{expires}.{digest(raw)}"
         capability = f"{scope}.{signed(scope)}"
