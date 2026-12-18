@@ -47,7 +47,10 @@ if (drawer) {
     if (e.key === "Escape" && !byId("shade").hidden) close.click();
   });
   for (const node of document.querySelectorAll("[data-dialog]")) {
-    node.onclick = () => byId(node.dataset.dialog).showModal();
+    node.onclick = () => {
+      byId(node.dataset.dialog).showModal();
+      if (node.matches(".connect-file")) byId("task-file-select").focus();
+    };
   }
   for (const node of document.querySelectorAll("[data-close]")) {
     node.onclick = () => node.closest("dialog").close();
@@ -315,7 +318,18 @@ async function errorText(res) {
   return page.querySelector(".login p")?.textContent || "로그인 상태와 연결을 확인하세요.";
 }
 
+function applyFileTabs(frame,mode) {
+  frame.contentWindow.postMessage({command:"file-tabs-mode",mode},"*");
+}
+
 function documentTabs(root) {
+  const rendered = root.querySelector(".rendered");
+  if (rendered) {
+    const frame = rendered.querySelector("iframe");
+    const apply = () => applyFileTabs(frame,preference("reader:"+rendered.dataset.doc+":tabs") || "auto");
+    frame.addEventListener("load",apply);
+    apply();
+  }
   const tabs = root.querySelectorAll("[data-tab]");
   async function activate(key) {
     for (const tab of tabs) tab.setAttribute("aria-pressed",tab.dataset.tab === key);
@@ -581,6 +595,19 @@ if (reader) {
   const display = byId("display");
   const zoom = byId("zoom");
   const key = "reader:" + reader.dataset.doc;
+  const fileTabs = byId("file-tabs-mode");
+  const tabsKey = key+":tabs";
+  fileTabs.value = preference(tabsKey) || "auto";
+  window.addEventListener("message",event=>{
+    if (event.source!==preview.contentWindow || event.origin!=="null" || event.data?.command!=="file-tabs-result") return;
+    byId("file-tabs-status").value = fileTabs.value==="single" && !event.data.found
+      ? "파일 탭을 찾지 못했습니다. 문서의 탭 묶음에 data-file-tabs를 지정하세요." : "";
+  });
+  fileTabs.onchange = () => {
+    preference(tabsKey,fileTabs.value);
+    applyFileTabs(preview,fileTabs.value);
+    measure();
+  };
   const [mode,level] = (preference(key) || "auto:1").split(":");
   display.value = mode === "pc" ? mode : "auto";
   let factor = Number(level) || 1;

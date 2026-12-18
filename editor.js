@@ -18,7 +18,7 @@ const suffix = source.dataset.name.split(".").pop().toLowerCase();
 const language = languages[suffix] || suffix;
 const editorForm = byId("edit-source");
 const tabs = byId("edit-tabs");
-const compareForm = document.querySelector(".edit-head ~ form.toolbar");
+const compareForm = byId("compare-version");
 const comparison = byId("comparison");
 const photoPanel = byId("photo-form")?.closest("details");
 const narrow = matchMedia("(max-width: 64rem), (pointer: coarse)");
@@ -27,6 +27,7 @@ let tab = "편집";
 function selectPane(name) {
   tab = name;
   tabs.hidden = !narrow.matches;
+  editorForm.closest("article").classList.toggle("compact",narrow.matches);
   for (const [label,pane] of Object.entries(panes)) {
     if (!pane) continue;
     pane.hidden = narrow.matches && label !== name;
@@ -73,7 +74,10 @@ editorForm.onsubmit = async event => {
   event.preventDefault();
   if (event.submitter?.name === "restore" && source.value !== originalSource && !confirm("편집 내용을 버리고 이 버전으로 복원할까요?")) return;
   const data = new FormData(editorForm,event.submitter);
+  byId("save-options")?.close();
   const article = editorForm.closest("article");
+  const saveButton = document.querySelector('[data-dialog="save-options"]');
+  saveButton.disabled = true;
   article.inert = true;
   try {
     const res = await fetch(editorForm.action,{method:"POST",body:data});
@@ -84,6 +88,7 @@ editorForm.onsubmit = async event => {
     statusLine.value = error.message + " 편집 내용은 이 화면에 유지됩니다.";
     statusLine.scrollIntoView({block:"center"});
     article.inert = false;
+    saveButton.disabled = false;
   }
 };
 let originalModel;

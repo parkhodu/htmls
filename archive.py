@@ -86,13 +86,17 @@ def editor(con, user, csrf, params, folders):
         raise ValueError("같은 문서의 버전을 선택하세요.")
     versions = "".join(f'<option value="{row["id"]}" {"selected" if row["id"] == base else ""}>버전 {row["n"]}</option>' for row in history)
     vid = ver["id"]
-    controls = ""
+    header = f"""<a id="edit-back" href="/documents/{doc["id"]}?version={vid}">← 문서</a>
+      <strong class="filename" title="{h(ver["entry"])}">{h(ver["entry"])}</strong><span class="edit-version">v{ver["n"]}</span>"""
+    controls = photos = ""
     if user["admin"]:
-        controls = f'<label>수정 사유 <input name="done" maxlength="500"></label><button class="primary">새 버전 저장</button>'
-        if vid != history[0]["id"]:
-            controls += '<button name="restore" value="1">이 버전 그대로 복원</button>'
-    photos = ""
-    if user["admin"]:
+        header += '<button class="primary" data-dialog="save-options">저장</button>'
+        restore = ('<button name="restore" value="1" form="edit-source">이 버전 그대로 복원</button>'
+                   if vid != history[0]["id"] else "")
+        controls = f"""<dialog id="save-options" aria-label="저장 옵션">
+        <div class="section-head"><h2>새 버전 저장</h2><button type="button" data-close aria-label="닫기">×</button></div>
+        <label class="stack">수정 사유 (선택)<input name="done" maxlength="500" form="edit-source"></label>
+        <div class="links"><button class="primary" form="edit-source">새 버전 저장</button>{restore}</div></dialog>"""
         from workbench import photo_panel
         photos = photo_panel(con,vid,csrf)
     before = file_data(con,base)
@@ -106,21 +110,19 @@ def editor(con, user, csrf, params, folders):
     if ver["entry"].lower().endswith((".html", ".htm")):
         from app import VIEWER_ORIGIN
         preview = f'<details id="live"><summary>HTML 실시간 미리보기</summary><iframe class="preview" sandbox="allow-scripts" title="편집 미리보기" src="{h(VIEWER_ORIGIN)}/draft"></iframe></details>'
-    return layout("소스 편집", f"""<article class="document">
-    <div class="edit-head"><a href="/documents/{doc["id"]}?version={vid}">← 문서</a><strong>{h(ver["entry"])}</strong>
-    {'<button class="primary" form="edit-source">저장</button>' if user["admin"] else ''}</div>
+    return layout("소스 편집", f"""<article class="document source-workspace">
     <div id="edit-tabs" hidden></div><output id="edit-status" role="status"></output>
-    <form class="links toolbar" method="get">{hidden("version",vid)}
+    <form class="links toolbar" id="compare-version" method="get">{hidden("version",vid)}
     <label>비교 기준 <select name="base">{versions}</select></label><button>비교</button>
     <span>선택한 버전 {ver["n"]}</span></form>
     {photos}<form method="post" action="/archive/save" class="stack" id="edit-source">
     {hidden("csrf",csrf)}{hidden("version",vid)}{hidden("head",history[0]["id"])}
     <div id="monaco" hidden></div>
     <div class="split" id="fallback"><label>기준 파일<textarea readonly id="base">{h(before)}</textarea></label>
-    <label>선택한 파일<textarea id="source" name="content" data-name="{h(ver["entry"])}"
+    <label><span>선택한 파일</span><textarea aria-label="선택한 파일" id="source" name="content" data-name="{h(ver["entry"])}"
     {"" if user["admin"] else "readonly"}>{h(after)}</textarea></label></div>
-    <div class="links">{controls}</div></form>{preview}<div id="comparison">{changes or "저장된 두 버전이 같습니다."}</div>
-    <script defer src="/static/editor.js"></script></article>""", user, csrf, folders=folders, active=doc["folder_id"], doc=doc)
+    </form>{controls}{preview}<div id="comparison">{changes or "저장된 두 버전이 같습니다."}</div>
+    <script defer src="/static/editor.js"></script></article>""", user, csrf, folders=folders, active=doc["folder_id"], doc=doc, editor_header=header)
 
 
 def save(con, fields, user):
@@ -413,7 +415,7 @@ def validate_delta(con, tid, files, changed, params):
         raise ValueError("수정 후 같은 경로가 되는 파일이 있습니다. 이름을 확인하세요.")
 
 
-def progress_panel(con, task, user, csrf, before=None):
+def progress_panel(con, task, before=None):
     tid = task["id"]
     rows = con.execute("""SELECT * FROM task_log WHERE task=? AND (? IS NULL OR id<?)
                           ORDER BY id DESC LIMIT 21""", (tid, before, before)).fetchall()
@@ -427,15 +429,27 @@ def progress_panel(con, task, user, csrf, before=None):
     if len(rows) > 20:
         body += f'<a class="toolbar" href="?task={tid}&amp;before={rows[19]["id"]}">더 오래된 기록</a>'
     if before:
-        return f'<section class="resume"><h2>이전 작업 기록</h2><a href="?task={tid}">최신 기록으로</a>{body}</section>'
-    if user["admin"]:
-        body += f"""<details><summary>작업 기록 남기기</summary>
-        <form class="stack" method="post" action="/archive/progress">
-        {hidden("csrf",csrf)}{hidden("task",tid)}
-        <label>작업 내용<textarea name="done" required maxlength="4000"></textarea></label>
-        <label>다음 할 일<textarea name="next" maxlength="4000"></textarea></label>
-        <button>기록 저장</button></form></details>"""
-    return '<section class="resume"><h2>작업 이어하기</h2>' + body + '</section>' if body else ""
+        return f'<section class="task-progress"><h2>이전 작업 기록</h2><a href="?task={tid}">최신 기록으로</a>{body}</section>'
+    return '<section class="task-progress"><h2>최근 작업 기록</h2>' + body + '</section>' if body else ""
+
+
+def task_header(task,csrf,admin):
+    tid = task["id"]
+    log = actions = ""
+    if admin:
+        actions = """<button data-dialog="task-settings">작업 설정</button>
+            <button class="primary" data-dialog="task-log">기록 남기기</button>"""
+        log = f"""<dialog id="task-log" aria-label="작업 기록 남기기">
+            <div class="section-head"><h2>작업 기록 남기기</h2><button data-close aria-label="닫기">×</button></div>
+            <form class="stack" method="post" action="/archive/progress">
+            {hidden("csrf",csrf)}{hidden("task",tid)}
+            <label>작업 내용<textarea name="done" required rows="4" maxlength="4000" autofocus></textarea></label>
+            <label>다음 할 일<textarea name="next" rows="3" maxlength="4000"></textarea></label>
+            <button class="primary">기록 저장</button></form></dialog>"""
+    download = f'<a class="task-download" href="?task={tid}&amp;export=1">반입용 ZIP 다운로드</a>'
+    return f"""<article class="document task-detail">
+        <div class="task-top"><a href="/archive/tasks">← 작업 목록</a><span>{h(task["status"])}</span></div>
+        <div class="task-title"><h1>{h(task["title"])}</h1><div class="task-actions">{download}{actions}</div></div>{log}"""
 
 
 def export(con, task, files, *, delta=False):
@@ -519,43 +533,58 @@ def screen(con, path, params, user, csrf, projects, folders):
                 validate_delta(con, tid, files, changed, params)
                 return export(con, task, changed, delta=True)
             return export(con,task,files)
-        content += f'<h1>{h(title)}</h1><a href="/archive/tasks">전체 작업</a> <a href="?task={tid}&amp;export=1">반입용 ZIP 다운로드</a>'
-        content += progress_panel(con, task, user, csrf, number(params["before"]) if params.get("before") else None)
-        content += f'<h2>연결 버전 이후 변경 · {len(changed)}건</h2>'
+        content = task_header(task,csrf,user["admin"])
+        content += progress_panel(con, task, number(params["before"]) if params.get("before") else None)
         if changed:
+            content += f'<section><h2>연결 버전 이후 변경 · {len(changed)}건</h2><div class="task-actions">'
             revision = revision_key(files, changed)
             content += f'<a class="toolbar" href="?task={tid}&amp;export=changes&amp;revision={revision}">수정본 ZIP 다운로드</a>'
             if user["admin"]:
                 content += post("/archive/continue", csrf, "수정본을 기준으로 후속 작업 만들기", task=tid, revision=revision)
+            content += "</div>"
             for row in changed:
                 name = "/".join(filter(None, (row["path"],row["filename"])))
-                content += f"""<p class="toolbar"><a href="/archive/editor?version={row['id']}&amp;base={row['base_id']}">
-                    {h(name)} · v{row['base_n']} → v{row['n']} 비교</a></p>"""
-        content += '<h2>반입 기준 파일</h2>'
+                content += f"""<a class="task-file" href="/archive/editor?version={row['id']}&amp;base={row['base_id']}">
+                    <span>{h(name)}</span><span>v{row['base_n']} → v{row['n']} 비교</span></a>"""
+            content += "</section>"
+        content += f'<section><h2>반입 기준 파일 · {len(files)}개</h2>'
         for row in files:
-            content += f'<p><a href="/documents/{row["document_id"]}?version={row["id"]}">{h(row["path"])}/{h(row["filename"])} (버전 {row["n"]})</a></p>'
+            name = "/".join(filter(None,(row["path"],row["filename"])))
+            content += f'<a class="task-file" href="/documents/{row["document_id"]}?version={row["id"]}"><span>{h(name)}</span><span>버전 {row["n"]}</span></a>'
+        if not files:
+            content += '<p class="task-empty">연결한 파일이 없습니다.</p>'
+        if user["admin"]:
+            content += '<button class="connect-file" data-dialog="task-settings">＋ 파일 연결</button>'
+        content += '</section>'
+        for label,key in (("작업 순서","instructions"),("체크리스트","checklist")):
+            if task[key]:
+                content += f'<details><summary>{label}</summary><pre>{h(task[key])}</pre></details>'
         if user["admin"]:
             from workbench import panel
             content += panel(tid,csrf)
-            if files:
-                content += post("/archive/restore-task", csrf, "이 작업의 파일을 새 버전으로 복원", task=tid)
             options = "".join(f'<option {"selected" if task["status"]==s else ""}>{s}</option>' for s in STATES)
             choices = con.execute("""SELECT v.id,v.n,v.filename,f.path FROM versions v JOIN documents d ON d.id=v.document_id
                 JOIN folders f ON f.id=d.folder_id WHERE f.project_id=? AND d.id NOT IN (SELECT item FROM trash WHERE kind='doc')
                 ORDER BY v.id DESC""", (pid,))
             sources = "".join(f'<option value="{v["id"]}">{h(v["path"])}/{h(v["filename"])} (버전 {v["n"]})</option>' for v in choices)
             removals = "".join(f'<option value="{v["id"]}">{h(v["path"])}/{h(v["filename"])} (버전 {v["n"]})</option>' for v in files)
-            content += f"""<form class="stack" method="post" action="/archive/task">
+            unlink = (f'<label>연결 해제<select name="unlink"><option value="">선택 안 함</option>{removals}</select></label>'
+                      if removals else "")
+            content += f"""<dialog id="task-settings" aria-label="작업 설정">
+            <div class="section-head"><h2>작업 설정</h2><button data-close aria-label="닫기">×</button></div>
+            <form class="stack" method="post" action="/archive/task">
             {hidden("csrf",csrf)}{hidden("project",pid)}{hidden("task",tid)}
             <label>작업명<input name="title" value="{h(title)}" required></label>
             <label>진행 상태<select name="status">{options}</select></label>
-            <label>파일 추가<select name="version"><option value="">선택 안 함</option>{sources}</select></label>
-            <label>연결 해제<select name="unlink"><option value="">선택 안 함</option>{removals}</select></label>
+            <label>파일 추가<select name="version" id="task-file-select"><option value="">선택 안 함</option>{sources}</select></label>
+            {unlink}
             <label>작업 순서<textarea name="instructions" rows="5">{h(task["instructions"])}</textarea></label>
             <label>체크리스트<textarea name="checklist" rows="5">{h(task["checklist"])}</textarea></label>
             <button class="primary">작업 저장</button></form>"""
-        else:
-            content += f'<p>{task["status"]}</p><pre>{h(task["instructions"])}</pre><pre>{h(task["checklist"])}</pre>'
+            if files:
+                content += '<details><summary>파일 버전 복원</summary>' + post(
+                    "/archive/restore-task", csrf, "이 작업의 파일을 새 버전으로 복원", task=tid) + '</details>'
+            content += '</dialog>'
     elif path == "/archive/tasks":
         review = params.get("review") == "1"
         title = "변경 검토" if review else "작업 목록"

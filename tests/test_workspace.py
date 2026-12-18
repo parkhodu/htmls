@@ -239,6 +239,41 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("<iframe",code)
         self.assertEqual(call(url+"&version=2",cookie=self.owner)[0],404)
 
+    def test_task_detail_actions(self):
+        self.archive_post("/archive/task",project=1,title="Masking",instructions="check <tag>")
+        page = call("/archive/tasks?task=1",cookie=self.owner)[2].decode()
+        self.assertIn('id="task-settings"',page)
+        self.assertIn('id="task-log"',page)
+        self.assertIn('파일 연결',page)
+        self.assertIn("check &lt;tag&gt;",page)
+        self.assertNotIn("연결 버전 이후 변경 · 0건",page)
+        with database() as con:
+            con.execute("INSERT INTO grants VALUES(2,1)")
+        page = call("/archive/tasks?task=1",cookie=self.login("reader")[0])[2].decode()
+        self.assertIn("check &lt;tag&gt;",page)
+        self.assertNotIn('id="task-settings"',page)
+        self.assertNotIn('action="/archive/progress"',page)
+
+    def test_editor_save_options(self):
+        self.browser_upload("Review.html",b"<p>before</p>")
+        self.browser_upload("Review.html",b"<p>after</p>",document=1)
+        page = call("/archive/editor?version=1",cookie=self.owner)[2].decode()
+        self.assertEqual(page.count('data-dialog="save-options"'),1)
+        self.assertIn('id="save-options"',page)
+        self.assertIn('name="restore"',page)
+        self.assertEqual(page.count('name="done" maxlength="500" form="edit-source"'),1)
+
+    def test_viewer_file_tabs_keep_original(self):
+        data = b'<nav data-file-tabs><button>One.java</button><button>Two.jsp</button></nav>'
+        self.browser_upload("Review.html",data)
+        page = call("/documents/1",cookie=self.owner)[2]
+        url = re.search(rb'iframe .*? src="([^"]+)"',page)[1].decode()
+        rendered = call(url,viewer=True)[2]
+        self.assertIn(b"file-tabs-mode",rendered)
+        self.assertIn(b"data-file-tabs",rendered)
+        for item in ("source","original"):
+            self.assertEqual(call("/versions/1/"+item,cookie=self.owner)[2],data)
+
     def test_workspace_tasks(self):
         self.task_pair()
         url = "/archive/tasks?review=1"

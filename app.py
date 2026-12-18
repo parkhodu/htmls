@@ -572,9 +572,50 @@ def app_route(env, con):
     raise WebError(404, "화면을 찾을 수 없습니다.")
 
 
-BRIDGE = """<script>
+BRIDGE = r"""<script>
+(() => {
+const tabStyle = document.createElement("style");
+const strip = '[data-devarchive-strip]';
+const rule = strip + ' {display:flex!important;flex-flow:row nowrap!important;overflow-x:auto!important;'+
+  'max-width:100%!important;min-width:0!important;box-sizing:border-box!important;gap:3px!important;'+
+  'justify-content:flex-start!important;scrollbar-width:thin;padding-block:0!important;height:auto!important;min-height:0!important}'+
+  strip + ' > * {flex:0 0 auto!important;white-space:nowrap!important;width:auto!important;margin-block:0!important;'+
+  'padding:5px 10px!important;font-size:13px!important;line-height:22px!important;min-height:34px!important;box-sizing:border-box!important}';
+let stripNode;
+function fileTabs() {
+  const marked = document.querySelector("[data-file-tabs]");
+  if (marked) return marked;
+  const counts = new Map();
+  for (const item of document.querySelectorAll('button,a,[role=tab],.tab,[data-tab],[class*="file-tab"]')) {
+    const group = item.parentElement;
+    if (!group || group === document.body || item.childElementCount>8 ||
+        !/\.[a-z0-9]{1,12}(?=$|[\s+\-−(])/i.test(item.textContent.trim())) continue;
+    const count = (counts.get(group)||0)+1;
+    counts.set(group,count);
+    if (count<2 || group.querySelector("pre,article,table,textarea")) continue;
+    if (group.matches('[role=tablist],[class*="tabs" i],[id*="tabs" i],.tab-bar,.tabbar,.tab-list') ||
+        ["sticky","fixed"].includes(getComputedStyle(group).position)) return group;
+  }
+}
+function setFileTabs(mode) {
+  if (mode !== "original" && !stripNode?.isConnected) stripNode = fileTabs();
+  if (!stripNode || mode === "original") {
+    tabStyle.remove();
+    stripNode?.removeAttribute("data-devarchive-strip");
+    return;
+  }
+  stripNode.setAttribute("data-devarchive-strip","");
+  tabStyle.media = mode === "single" ? "all" : "(max-width:1000px), (max-height:700px)";
+  tabStyle.textContent = rule;
+  if (!tabStyle.isConnected) document.head.append(tabStyle);
+}
 window.addEventListener("message", (event) => {
   if (event.source !== window.parent || event.origin !== APP_ORIGIN) return;
+  if (event.data?.command === "file-tabs-mode") {
+    setFileTabs(event.data.mode);
+    window.parent.postMessage({command:"file-tabs-result",found:!!stripNode},APP_ORIGIN);
+    return;
+  }
   if (event.data?.command === "snapshot") {
     window.parent.postMessage({command:"screen-text",value:(document.body?.innerText || "").slice(0,100000)},APP_ORIGIN);
     return;
@@ -598,6 +639,7 @@ window.addEventListener("message", (event) => {
   const found = window.find(value, false, false, true, false, false, false);
   window.parent.postMessage({command: "find-result", found}, APP_ORIGIN);
 });
+})();
 </script>"""
 
 
@@ -607,7 +649,7 @@ def viewer_route(env, con):
     if env["PATH_INFO"] == "/health":
         return as_json({"status": "ok"})
     if env["PATH_INFO"] == "/draft":
-        script = """<!doctype html><meta charset="utf-8"><style>body{margin:0}iframe{width:100%;height:100vh;border:0}</style>
+        script = """<!doctype html><meta charset="utf-8"><style>body{margin:0}iframe{display:block;width:100%;height:100vh;border:0}</style>
         <iframe sandbox="allow-scripts" title="HTML"></iframe><script>
         addEventListener('message', event => {
           if (event.origin === ORIGIN && event.source === parent && typeof event.data === "string")

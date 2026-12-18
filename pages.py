@@ -36,7 +36,7 @@ def upload_button():
     return f'<button class="primary add" data-dialog="uploads" aria-label="업로드">{icon("upload")}업로드</button>'
 
 
-def layout(title, content, user=None, csrf="", query="", *, folders=(), active=None, doc=None, reader=False, library=False, last_folder=None):
+def layout(title, content, user=None, csrf="", query="", *, folders=(), active=None, doc=None, reader=False, library=False, last_folder=None, editor_header=""):
     header = """<a class="brand" href="/"><svg width="24" height="24" viewBox="0 0 24 25" aria-hidden="true">
       <path fill="#204fc7" d="M1 6 12 0 23 6 12 12Z"/><path fill="#477bea" d="M1 10 12 16 23 10V13.5L12 19.5 1 13.5Z"/>
       <path fill="#86aafa" d="M1 16 12 22 23 16V19L12 25 1 19Z"/></svg>DevArchive</a>"""
@@ -68,7 +68,10 @@ def layout(title, content, user=None, csrf="", query="", *, folders=(), active=N
           <form class="search" action="/" role="search">{search}
           <button>검색</button><button type="button" data-close aria-label="닫기">×</button></form></dialog>"""
         actions = ""
-        if reader:
+        if editor_header:
+            header = editor_header
+            add = ""
+        elif reader:
             header = f"""<a id="back-list" href="/">{icon("back")}목록</a>
               <strong class="filename" title="{h(title)}">{h(title)}</strong>"""
             actions = f"""<button class="icon" id="expand" aria-label="전체화면" title="전체화면">{icon("full")}</button>
@@ -325,6 +328,9 @@ def document(user, csrf, doc, version, versions, files, preview, viewer_origin, 
       <button id="palette" aria-label="보기 도구" aria-expanded="false">☰</button>
       <div class="reader-bar" hidden>
       <select id="display" aria-label="보기 방식"><option value="auto">자동</option><option value="pc">PC 화면</option></select>
+      <select id="file-tabs-mode" aria-label="문서 안 파일 탭"><option value="auto">파일 탭 자동</option>
+      <option value="single">파일 탭 한 줄</option><option value="original">파일 탭 원본</option></select>
+      <output id="file-tabs-status" role="status"></output>
       <button id="minus" aria-label="축소">−</button><button id="zoom" title="원래 크기">100%</button><button id="plus" aria-label="확대">＋</button>
       <button id="fit">너비 맞춤</button>
       <form class="find" role="search"><input id="find" aria-label="문서 안 찾기" placeholder="문서 안 찾기" type="search" maxlength="120"><button>찾기</button><output aria-live="polite"></output></form></div>
