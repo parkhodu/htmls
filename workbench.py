@@ -206,6 +206,22 @@ def panel(tid,csrf):
     <button>변경 미리보기</button></form></details>"""
 
 
+def review_diff(base, change, name, label):
+    lines = difflib.unified_diff(base.splitlines(True),change.splitlines(True),name,label,n=3)
+    diff = "".join(f'<span class="{"added" if line.startswith("+") else "removed" if line.startswith("-") else "context"}">{h(line.rstrip(chr(10)))}</span>\n' for line in lines)
+    return f'<pre class="source">{diff or "본문 차이 없음"}</pre>'
+
+
+def review_head(con, row):
+    return con.execute("""SELECT id,n,filename,length(original) size FROM versions
+        WHERE document_id=? ORDER BY n DESC LIMIT 1""", (row["document_id"],)).fetchone()
+
+
+def resolution_token(signature, base, head):
+    from app import signed
+    return signed(f"resolve:{signature}:{base}:{head}")
+
+
 def review(con, fields, files, user, csrf, folders):
     from app import find, go, number, response, signed
     tid = number(fields.get("task"))
@@ -231,14 +247,47 @@ def review(con, fields, files, user, csrf, folders):
     payload = base64.b64encode(raw).decode()
     inputs = "".join(hidden(k,v) for k,v in {**args,"task":tid,"csrf":csrf,"payload":payload,"signature":signature}.items())
     blocks = []
-    for r,name,target,before,after,_ in results:
-        lines = difflib.unified_diff(before.splitlines(True),after.splitlines(True),name,target,n=3)
-        diff = "".join(f'<span class="{"added" if line.startswith("+") else "removed" if line.startswith("-") else "context"}">{h(line.rstrip(chr(10)))}</span>\n' for line in lines)
-        blocks.append(f"""<section class="review-item"><label><input type="checkbox" name="pick_{r['id']}" value="1">
-        {h(name)} · v{r['n']}</label><p>→ {h(target)}</p><pre class="source">{diff or "경로 또는 인코딩 변경"}</pre></section>""")
+    conflicts = 0
+    budget = MAX
+    for r,name,target,before,after,data in results:
+        head = review_head(con,r)
+        base = r["id"]
+        diff = review_diff(before,after,name,target)
+        if head["id"] == base:
+            blocks.append(f"""<section class="review-item"><label><input type="checkbox" name="pick_{base}" value="1">
+            {h(name)} · v{r['n']}</label><p>→ {h(target)}</p>{diff}</section>""")
+            continue
+        conflicts += 1
+        server = f"서버 최신본 v{head['n']}"
+        resolution = "파일명이나 형식이 변경됐거나 비교 용량을 초과했습니다. 최신본을 다시 연결해 검토하세요."
+        if head["filename"] == r["filename"] and head["size"] <= budget:
+            raw_head = con.execute("SELECT original FROM versions WHERE id=?", (head["id"],)).fetchone()[0]
+            budget -= len(raw_head)
+            try:
+                current, _ = decode_source(raw_head)
+            except ValueError:
+                current = None
+            if current is not None:
+                proof = resolution_token(signature, base, head["id"])
+                identical = raw_head == data and target == name
+                option = "" if identical else '<option value="incoming">수정본을 새 버전으로 저장</option>'
+                if target != name:
+                    option = '<option value="incoming">수정본을 변경 경로에 복사</option>'
+                resolution = f"""{hidden(f"reviewed_{base}",proof)}
+                <label>이 파일 처리<select name="pick_{base}">
+                <option value="">건너뛰기 · 기준본 유지</option>
+                <option value="server">{server} 연결{" · 수정본과 동일" if identical else ""}</option>{option}
+                </select></label>
+                <details><summary>기준본 v{r['n']} 보기</summary><pre class="source">{h(before)}</pre></details>
+                <details open><summary>기준본 → {server}</summary>{review_diff(before,current,name,server)}</details>"""
+        blocks.append(f"""<section class="review-item conflict"><h2>{h(name)}</h2>
+        <p>충돌 · 기준본 v{r['n']} / {server} · {h(head['filename'])}</p>{resolution}
+        <details open><summary>기준본 → 수정본 · {h(target)}</summary>{diff}</details></section>""")
+    warning = f'<p role="status">충돌 {conflicts}건 · 전체 선택에서 제외됩니다. 파일별로 처리 방법을 선택하세요.</p>' if conflicts else ""
+    toggle = '<button type="button" id="toggle-picks" hidden>전체 선택</button>' if conflicts < len(results) else ""
     body = f"""<article class="document"><a href="/archive/tasks?task={tid}">작업으로 돌아가기</a>
     <h1>변경 검토 · {len(results)}개 파일</h1><form method="post" action="/archive/review" class="stack">
-    {inputs}<button type="button" id="toggle-picks" hidden>전체 선택</button>{''.join(blocks)}
+    {inputs}{warning}{toggle}{''.join(blocks)}
     <label>작업 메모<input name="done" maxlength="500"></label><button class="primary">선택한 파일로 후속 작업 만들기</button></form></article>"""
     return response(layout("변경 검토",body,user,csrf,folders=folders))
 
@@ -249,12 +298,25 @@ def store_changes(con, task, results, fields, user):
     pid = task["project_id"]
     chosen = {}
     for row,name,target,before,after,data in results:
-        if fields.get(f"pick_{row['id']}")!="1":
+        base = row["id"]
+        choice = fields.get(f"pick_{base}")
+        if not choice:
             continue
         doc = document(con,row["document_id"])
-        latest = con.execute("SELECT max(n) FROM versions WHERE document_id=?", (doc["id"],)).fetchone()[0]
-        if doc["project_id"]!=pid or latest!=row["n"]:
-            raise ValueError(f"{name}의 최신 버전을 다시 연결하세요. 검토 중 바뀐 내용은 덮어쓰지 않습니다.")
+        head = review_head(con,row)
+        if doc["project_id"] != pid:
+            raise ValueError("프로젝트가 변경됐습니다.")
+        if head["id"] != base:
+            proof = resolution_token(fields["signature"], base, head["id"])
+            if choice not in ("server","incoming") or not hmac.compare_digest(
+                    proof.encode(), fields.get(f"reviewed_{base}","").encode()):
+                raise ValueError(f"{name}의 최신 버전이 변경됐습니다. 다시 검토하세요.")
+            if choice == "server" or (name == target and con.execute(
+                    "SELECT original=? FROM versions WHERE id=?", (data, head["id"])).fetchone()[0]):
+                chosen[base] = head["id"]
+                continue
+        elif choice != "1":
+            raise ValueError("검토한 파일을 다시 확인하세요.")
         dest = PurePosixPath(target)
         fid = doc["folder_id"]
         if name!=target:

@@ -292,6 +292,7 @@ class WorkspaceTests(unittest.TestCase):
         body, kind = upload_body("changes.diff",data,self.csrf,2,task=1,**args)
         status,_,page = call("/archive/review","POST",body.replace(b'name="file"',b'name="bundle"'),kind,self.owner)
         self.assertEqual(status,200,page[:900])
+        self.review_page = page.decode()
         return {k:html.unescape(v) for k,v in re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"',page.decode())}
 
     def test_patch_review_selective_save_and_conflict(self):
@@ -305,6 +306,36 @@ class WorkspaceTests(unittest.TestCase):
         with database() as con:
             self.assertEqual(con.execute("SELECT count(*) FROM versions").fetchone()[0],3)
             self.assertEqual(set(r[0] for r in con.execute("SELECT version FROM task_versions WHERE task=2")),{2,3})
+
+    def test_review_resolves_each_conflict_and_rechecks_server(self):
+        self.task_pair()
+        for doc, name in enumerate(("One.java","Two.java"),1):
+            self.assertEqual(self.browser_upload(name,b"// server <new>",document=doc)[0],303)
+        fields = self.proposed(package="demo.src",replacement="new.app")
+        self.assertIn("서버 최신본 v2", self.review_page)
+        self.assertIn("server &lt;new&gt;", self.review_page)
+        self.assertNotIn("server <new>", self.review_page)
+        self.assertEqual(self.archive_post("/archive/review",**fields,pick_1="1")[0],400)
+        self.assertEqual(self.browser_upload("Two.java",b"// server v3",document=2)[0],303)
+        self.assertEqual(self.archive_post("/archive/review",**fields,pick_1="incoming",pick_2="server")[0],400)
+        fields = self.proposed(package="demo.src",replacement="new.app")
+        self.assertEqual(self.archive_post("/archive/review",**fields,pick_1="incoming",pick_2="server")[0],303)
+        with database() as con:
+            self.assertEqual({r[0] for r in con.execute("SELECT version FROM task_versions WHERE task=2")},{5,6})
+            self.assertEqual(con.execute("SELECT count(*) FROM versions").fetchone()[0],6)
+        self.assertEqual(call("/versions/3/original",cookie=self.owner)[2],b"// server <new>")
+        self.assertIn(b"package new.app",call("/versions/6/original",cookie=self.owner)[2])
+
+    def test_review_can_skip_conflict_and_reuse_identical_head(self):
+        self.task_pair()
+        fields = self.proposed(package="demo.src",replacement="new.app")
+        self.browser_upload("One.java",b"package new.app;\n// src/main\n",document=1)
+        self.assertEqual(self.archive_post("/archive/review",**fields,pick_2="1")[0],303)
+        fields = self.proposed(package="demo.src",replacement="new.app")
+        self.assertEqual(self.archive_post("/archive/review",**fields,pick_1="server")[0],303)
+        with database() as con:
+            self.assertEqual({r[0] for r in con.execute("SELECT version FROM task_versions WHERE task=3")},{2,3})
+            self.assertEqual(con.execute("SELECT count(*) FROM versions").fetchone()[0],4)
 
     def test_path_copy_and_invalid_hunks(self):
         from workbench import apply_patch, patches

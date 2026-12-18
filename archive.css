@@ -182,3 +182,9 @@ html.reading,html:has(dialog[open]),html:has(#shade:not([hidden])) { overflow:hi
   .shell .bar .icon { min-width:2.75rem; }
   .reader-bar .find input { width:6rem; }
 }
+
+.review-item.conflict { padding:.9rem; border-inline-start:3px solid #b66a13; background:var(--color-paper-2); }
+.conflict :is(label,details) { display:block; margin-top:.75rem; }
+.conflict select { width:100%; margin-top:.25rem; }
+.conflict summary { cursor:pointer; }
+.conflict .source { background:var(--color-plate); }
