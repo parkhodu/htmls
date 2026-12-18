@@ -206,6 +206,209 @@ class WorkspaceTests(unittest.TestCase):
             self.assertIn("files/old.html", archive.namelist())
             self.assertNotIn("files/new.html", archive.namelist())
 
+    def archive_post(self, route, **fields):
+        return call(route, "POST", urlencode({"csrf":self.csrf,**fields}).encode(),
+                    "application/x-www-form-urlencoded",self.owner)
+
+    def test_source_edit_tags_restore_and_trash(self):
+        self.assertEqual(self.browser_upload("App.java", b"class App {}")[0],303)
+        self.assertIn(b"class App",call("/archive/editor?version=1",cookie=self.owner)[2])
+        self.assertEqual(self.archive_post("/archive/save",version=1,head=1,content="class App { int i; }")[0],303)
+        self.assertEqual(self.archive_post("/archive/save",version=1,head=1,content="stale")[0],400)
+        self.assertEqual(self.archive_post("/archive/save",version=1,head=2,restore=1)[0],303)
+        self.assertEqual(call("/versions/3/original",cookie=self.owner)[2],b"class App {}")
+        self.archive_post("/archive/tags",document=1,tags="#accounting")
+        self.assertIn(b"App.java",call("/?q=accounting",cookie=self.owner)[2])
+        self.archive_post("/favorite",document=1)
+        self.assertIn(b"App.java",call("/?favorites=1",cookie=self.owner)[2])
+        self.archive_post("/archive/trash",kind="folder",item=2)
+        self.assertEqual(call("/documents/1",cookie=self.owner)[0],404)
+        with database() as con:
+            batch = con.execute("SELECT batch FROM trash LIMIT 1").fetchone()[0]
+        self.archive_post("/archive/recover",batch=batch)
+        self.assertEqual(call("/versions/3/original",cookie=self.owner)[2],b"class App {}")
+        self.archive_post("/archive/trash",kind="doc",item=1)
+        with database() as con:
+            con.execute("UPDATE trash SET deleted=datetime('now','-31 days')")
+        initialize()
+        with database() as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM versions").fetchone()[0],0)
+
+    def test_task_delta_tracks_pinned_version_and_rejects_stale_download(self):
+        import hashlib
+        self.browser_upload("App.java", b"original")
+        self.browser_upload("Keep.java", b"unchanged")
+        self.archive_post("/archive/task", project=1, title="Switch", version=1)
+        self.archive_post("/archive/task", project=1, task=1, title="Switch", version=2)
+        for version, content in [(1, "middle"), (3, "latest")]:
+            self.assertEqual(self.archive_post("/archive/save", version=version, head=version, content=content)[0], 303)
+        page = call("/archive/tasks?task=1", cookie=self.owner)[2]
+        self.assertIn(b"version=4&amp;base=1", page)
+        revision = re.search(rb"revision=([0-9a-f]{64})",page)[1].decode()
+        path = "/archive/tasks?task=1&export=changes&revision=" + revision
+        self.assertEqual(call(path,cookie=self.login("reader")[0])[0],404)
+        with zipfile.ZipFile(io.BytesIO(call(path,cookie=self.owner)[2])) as package:
+            self.assertEqual([p for p in package.namelist() if p.startswith("source/")], ["source/01 작업 기록/App.java"])
+            self.assertEqual(package.read("source/01 작업 기록/App.java"), b"latest")
+            self.assertIn(b"-original", package.read("changes.diff"))
+            self.assertNotIn(b"middle", package.read("changes.diff"))
+            item = json.loads(package.read("manifest.json"))["files"][0]
+            self.assertEqual(item["baseSha256"], hashlib.sha256(b"original").hexdigest())
+            self.assertEqual(item["sha256"], hashlib.sha256(b"latest").hexdigest())
+        follow = self.archive_post("/archive/continue", task=1, revision=revision)
+        self.assertEqual(follow[1]["Location"], "/archive/tasks?task=2")
+        with zipfile.ZipFile(io.BytesIO(call("/archive/tasks?task=2&export=1",cookie=self.owner)[2])) as package:
+            self.assertEqual(package.read("source/01 작업 기록/App.java"), b"latest")
+            self.assertEqual(package.read("source/01 작업 기록/Keep.java"), b"unchanged")
+        self.archive_post("/archive/save",version=4,head=4,content="original")
+        self.assertEqual(self.archive_post("/archive/continue",task=1,revision=revision)[0],400)
+        self.assertEqual(call(path,cookie=self.owner)[0],400)
+        self.assertNotIn(b"export=changes", call("/archive/tasks?task=1",cookie=self.owner)[2])
+        with zipfile.ZipFile(io.BytesIO(call("/archive/tasks?task=1&export=1",cookie=self.owner)[2])) as package:
+            self.assertEqual(package.read("source/01 작업 기록/App.java"), b"original")
+
+    def test_task_log_persists_and_escapes_progress(self):
+        self.archive_post("/archive/task", project=1, title="Switch")
+        self.assertEqual(self.archive_post("/archive/progress",task=1,done="   ")[0],400)
+        for msg in ["first", "<script>last</script>"]:
+            self.assertEqual(self.archive_post("/archive/progress",task=1,done=msg,next="verify")[0],303)
+        initialize()
+        page = call("/archive/tasks?task=1",cookie=self.owner)[2]
+        self.assertLess(page.index(b"&lt;script&gt;last"),page.index(b"first"))
+        self.assertNotIn(b"<script>last", page)
+        self.assertEqual(call("/archive/tasks?task=1",cookie=self.login("reader")[0])[0],404)
+        with zipfile.ZipFile(io.BytesIO(call("/archive/tasks?task=1&export=1",cookie=self.owner)[2])) as package:
+            resume = package.read("resume.txt")
+            self.assertIn(b"verify",resume)
+            self.assertNotIn(b"first",resume)
+
+    def task_pair(self):
+        for i,name in enumerate(["One.java","Two.java"],1):
+            self.assertEqual(self.browser_upload(name,b"package demo.src;\n// src/main\n")[0],303)
+            self.assertEqual(self.archive_post("/archive/task", project=1, task=1 if i>1 else "",title="Two files",version=i)[0],303)
+
+    def proposed(self, data=b"", **args):
+        import html
+        body, kind = upload_body("changes.diff",data,self.csrf,2,task=1,**args)
+        status,_,page = call("/archive/review","POST",body.replace(b'name="file"',b'name="bundle"'),kind,self.owner)
+        self.assertEqual(status,200,page[:900])
+        return {k:html.unescape(v) for k,v in re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"',page.decode())}
+
+    def test_patch_review_selective_save_and_conflict(self):
+        self.task_pair()
+        change = b"--- a/One.java\n+++ b/One.java\n@@ -1,2 +1,2 @@\n package demo.src;\n-// src/main\n+// changed\n"
+        fields = self.proposed(change,package="demo.src",replacement="new.app")
+        self.assertIn("signature",fields)
+        self.assertEqual(self.archive_post("/archive/review",**fields,pick_1="1")[0],303)
+        self.assertEqual(call("/versions/3/original",cookie=self.owner)[2],b"package new.app;\n// changed\n")
+        self.assertEqual(self.archive_post("/archive/review",**fields,pick_2="1",pick_1="1")[0],400)
+        with database() as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM versions").fetchone()[0],3)
+            self.assertEqual(set(r[0] for r in con.execute("SELECT version FROM task_versions WHERE task=2")),{2,3})
+
+    def test_path_copy_and_invalid_hunks(self):
+        from workbench import apply_patch, patches
+        self.task_pair()
+        fields = self.proposed(old="01 작업 기록",new="app/src")
+        self.assertEqual(self.archive_post("/archive/review",**fields,pick_1="1")[0],303)
+        with zipfile.ZipFile(io.BytesIO(call("/archive/tasks?task=2&export=1",cookie=self.owner)[2])) as z:
+            self.assertIn("source/app/src/One.java",z.namelist())
+            self.assertIn("source/01 작업 기록/Two.java",z.namelist())
+        with self.assertRaises(ValueError):
+            patches("--- a/../file\n+++ b/../file\n@@ -1 +1 @@\n-x\n+y")
+        with self.assertRaises(ValueError):
+            apply_patch("changed\n",patches("--- a/file\n+++ b/file\n@@ -1 +1 @@\n-x\n+y")["file"])
+        self.assertEqual(apply_patch("old",patches("--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file")["file"]),"new")
+
+    def test_import_modified_bundle_with_hash(self):
+        self.task_pair()
+        out = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(call("/archive/tasks?task=1&export=1",cookie=self.owner)[2])) as z, zipfile.ZipFile(out,"w") as result:
+            for name in z.namelist():
+                result.writestr(name,b"class One {}" if name.endswith("One.java") else z.read(name))
+        fields = self.proposed(out.getvalue())
+        self.assertEqual(self.archive_post("/archive/review",**fields,pick_1="1")[0],303)
+        self.assertEqual(call("/versions/3/original",cookie=self.owner)[2],b"class One {}")
+
+    def test_folder_scope_screen_search_and_revocation(self):
+        self.browser_upload("allowed.html",b"<p>Allowed</p>")
+        self.archive_post("/archive/screen",version=1,content="DynamicOnly")
+        with database() as con:
+            con.execute("INSERT INTO folders VALUES(4,1,'01 작업 기록/child')")
+        for fid,title in [(1,"Private"),(4,"Child")]:
+            data,kind=upload_body(title+".html",f"<p>{title}</p>".encode(),self.csrf,fid)
+            self.assertEqual(call("/upload","POST",data,kind,self.owner)[0],303)
+        self.archive_post("/archive/task",project=1,title="HiddenTask",version=2)
+        self.archive_post("/settings/folder-access",user=2,folder=2,action="grant")
+        reader,csrf=self.login("reader")
+        home=call("/?project=1",cookie=reader)[2]
+        self.assertIn(b"allowed.html",home)
+        self.assertIn(b"Child.html",home)
+        self.assertNotIn(b"Private.html",home)
+        self.assertIn(b"allowed.html",call("/?q=DynamicOnly",cookie=reader)[2])
+        for path in ["/documents/2","/archive/editor?version=2","/versions/2/original","/archive/tasks?task=1&export=1","/projects/1/resume"]:
+            self.assertEqual(call(path,cookie=reader)[0],404,path)
+        self.assertIn(b"allowed.html",call("/archive/editor?version=1",cookie=reader)[2])
+        page=call("/documents/1",cookie=reader)[2]
+        preview=re.search(rb'iframe .*? src="([^"]+)"',page)[1].decode()
+        self.assertEqual(call(preview,viewer=True,cookie=reader)[0],200)
+        self.archive_post("/settings/folder-access",user=2,folder=2,action="revoke")
+        self.assertEqual(call(preview,viewer=True,cookie=reader)[0],404)
+        self.assertNotIn(b"allowed.html",call("/?q=DynamicOnly",cookie=reader)[2])
+
+    @unittest.skipUnless(__import__("shutil").which("tesseract"),"NAS container OCR engine required")
+    def test_real_ocr(self):
+        self.browser_upload("Demo.java", b"class Demo {}")
+        sample = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAhcAAABpAQAAAAChFTx9AAADYUlEQVR4nO1XO3LbMBB9IJmIhSdkqSrUEXQCi5OLxMdIkYmQTIocw7kJnaRw6SPQTuMS9riAZyBsZkGCBCA7jRsXfIUE4fOweLvYhQThpaDsxRTAwhFj0SPGokeMRY/XqwcJABeboPexSKYd/rsXESnsyCInvSdFQEXUgQyQEyfsU0BQj71yHfSXCET9jiZY5le4goX1rPdAizbeqcf51DqgxfllcpZzaDyApLcMxFMjtFBT+wFXJE3CIayBarrO90m70vMSh9zosdVBQQdWj3qs6Ct1e904PSrqd7qxKzOc+JpsQ2Qryl2DKKf+S26qLtCDHVDiDBfy4LdeQ5+xp0LUGK08ANdf35ht6MUMoBqEbI6UoofE54jCbrzxhpe0aGuZxliN7xD+xBnrl/gFGDe+ZUWsRployiiBmVkg1ixA36LAJpg7cVQcTGbqvJm2nfF++Orc6pNoyNtRJ+a/f8aOHDhznwlHEgv2qSP4xgn7DYCONRUPwzo7df5JKbJb39qO3yqx4yDd+TdjlznSAnj0DXfgG+BnwiF/RPMvjykE6zWjw+O3hKOddgFwJ9pB3AsxxsC1KCDvQ44i9gxzbBJPymNDWgq9Jl2CiDjWHH0z8mMKbHE1/6CSE0TMsYqyAeIAGlDB3wR2YI2VSu/LpyAkKj26b0fjsobzogq2YceVXcKxCi0rkhQ24F2wjW6drDGHTw4OWRK2A0RguztHn3JsufdmnK2D2zfj49y8TurS2M4CWsnB+IDn8SH5nQGHNsoocFYcolmPMghUKpJRb5OaRTnl2/ekKANsmVjJHL3LXCjQ4Y59yWGbJOVQdLNNQjkbTdGAnPx1VKOi8suu5Swd2aGg8dlFsEMta+AXIvTB4ZRE2aV1jm1wlat325ecJZJ7p4LDsWt7Z8zMIQyusIOpMzVs35U9xY+HTE8125lYqEhzIpJ7QX3T7awwK6rINCbXleEng6uVTiDra+VvkhDWrfO1ktsdclLA3r09KrKNBZqYQ2I1cfCAGwvfHxsUOOEbIYdIUuKoviRhCPk20XSNNTK85crBSwWHQ5fmIJ/QB5ytEz2GAzVExluo+dUUYhp5AlYs/5Ff7Vv7pchezICFI8GiaYxFjxiLHjEWPWIsesRY9Iix6BFj0SPGogci/ANRd7rfFBEaZgAAAABJRU5ErkJggg==")
+        body,kind = upload_body("sample.png",sample,self.csrf,2,version=1,op="recognize")
+        status,_,raw = call("/archive/capture","POST",body.replace(b'name="file"',b'name="image"'),kind,self.owner)
+        self.assertEqual(status,200,raw)
+        self.assertIn("SOURCE",json.loads(raw)["text"])
+        with database() as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM captures").fetchone()[0],0)
+
+    def test_capture_storage_and_ocr(self):
+        self.browser_upload("Test.java", b"class A{}")
+        png=base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        body,kind=upload_body("photo.png",png,self.csrf,2,version=1,op="save")
+        self.assertEqual(call("/archive/capture","POST",body.replace(b'name="file"',b'name="image"'),kind,self.owner)[0],200)
+        self.assertEqual(call("/archive/photo?id=1",cookie=self.owner)[2],png)
+        self.assertNotEqual(call("/archive/photo?id=1",cookie=self.login("reader")[0])[0],200)
+        with patch("subprocess.run",return_value=subprocess.CompletedProcess([],0,stdout=b"class Example")):
+            self.assertIn(b"class Example",self.archive_post("/archive/capture",version=1,photo=1,op="recognize")[2])
+        self.archive_post("/archive/capture",version=1,photo=1,op="remove")
+        self.assertEqual(call("/archive/photo?id=1",cookie=self.owner)[0],404)
+
+    def test_folder_source_task_and_export(self):
+        data, kind = upload_body("Demo/src/Main.java", b"class Main {}", self.csrf, 2)
+        data = data.replace(b'name="file"',b'name="sources"')
+        result = call("/archive/import","POST",data,kind,self.owner)
+        self.assertEqual(result[0],303)
+        page = call(result[1]["Location"],cookie=self.owner)
+        self.assertIn(b"Demo/src/Main.java",page[2])
+        self.assertEqual(self.archive_post("/archive/task",task=1,project=1,title="Test",status="작업 중",
+                                           instructions="Run locally",checklist="Verify")[0],303)
+        package = call("/archive/tasks?task=1&export=1",cookie=self.owner)
+        with zipfile.ZipFile(io.BytesIO(package[2])) as archive:
+            self.assertIn("viewer.html",archive.namelist())
+            self.assertIn("source/01 작업 기록/Demo/src/Main.java",archive.namelist())
+            self.assertIn(b"+class Main",archive.read("changes.diff"))
+            self.assertIn(b"Run locally",archive.read("guide.html"))
+            self.assertIn(b"sha256",archive.read("manifest.json"))
+
+    def test_agent_folder_import_is_idempotent_and_supports_group_restore(self):
+        data = {"folder":2,"request_id":"batch-file-test","sources":[
+            {"filename":name,"base64":base64.b64encode(b"original").decode()}
+            for name in ("app/a.py","app/sub/b.java","app/.env","app/build/ignore.ts")]}
+        for expected in (201,200):
+            status,_,body = call("/api/import","POST",json.dumps(data).encode(),"application/json",token="test-only-token")
+            self.assertEqual(status,expected)
+            self.assertEqual(json.loads(body)["task"],1)
+        self.assertEqual(self.archive_post("/archive/restore-task",task=1)[0],303)
+        with database() as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM versions").fetchone()[0],4)
+            self.assertEqual(con.execute("SELECT count(*) FROM task_versions WHERE task=2").fetchone()[0],2)
+
     def test_mcp_stdio_handshake(self):
         messages = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
@@ -216,4 +419,4 @@ class WorkspaceTests(unittest.TestCase):
                               text=True, capture_output=True, check=True)
         handshake, tools = list(map(json.loads, proc.stdout.splitlines()))
         self.assertEqual(handshake["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual(len(tools["result"]["tools"]), 3)
+        self.assertEqual({tool["name"] for tool in tools["result"]["tools"]}, {"list_folders","upload_document","add_document_version","upload_source_folder"})

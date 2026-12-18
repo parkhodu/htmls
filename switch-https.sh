@@ -12,6 +12,10 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 cd "$(dirname "$0")"
+if [ -f docs-edge/compose.yaml ]; then
+  echo "Public HTTPS edge already installed. Use the regular ZIP deployment." >&2
+  exit 1
+fi
 case "$(pwd -P)" in
   /volume[0-9]*/*) ;;
   *) echo 'Run from the existing application folder in a Synology shared folder.' >&2; exit 1 ;;

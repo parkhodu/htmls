@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pages
+import archive
 from storage import LIMIT, database, digest, ensure_folder, normalize, password_hash, safe_name, text, upload, write_note
 
 ROOT = Path(__file__).resolve().parent
@@ -27,7 +28,7 @@ VIEWER_ORIGIN = os.getenv("DOCS_VIEWER_ORIGIN", "http://localhost:8081").rstrip(
 PUBLIC_HTTPS = os.getenv("DOCS_PUBLIC_HTTPS", "0") == "1"
 SECRET = secrets.token_bytes(48)
 COOKIE = "docs_session"
-STATIC = {"app.css", "base.css", "tokens.css", "app.js"}
+STATIC = {"app.css", "base.css", "tokens.css", "app.js", "editor.js", "archive.css"}
 SESSION_TTL = 12 * 3600
 NEXT_TRIES = {}
 NOTES_SQL = "SELECT n.*,v.document_id FROM notes n LEFT JOIN versions v ON v.id=n.version_id"
@@ -119,9 +120,24 @@ def project_allowed(con, user, project_id):
         raise WebError(404, "자료를 찾을 수 없습니다.")
 
 
+def visible_folders(con, user):
+    return con.execute("""SELECT f.*,p.name project FROM folders f JOIN projects p ON p.id=f.project_id
+        WHERE f.id NOT IN (SELECT item FROM trash WHERE kind='folder') AND (? OR
+        EXISTS(SELECT 1 FROM grants WHERE user_id=? AND project_id=p.id) OR
+        EXISTS(SELECT 1 FROM folder_grants g JOIN folders root ON root.id=g.folder_id
+            WHERE g.user_id=? AND root.project_id=p.id AND (root.id=f.id OR
+            substr(f.path,1,length(root.path)+1)=root.path||'/')))
+        ORDER BY p.name,f.path""", (user["admin"],user["id"],user["id"])).fetchall()
+
+
+def document_allowed(con, user, doc):
+    if not user["admin"] and not any(f["id"] == doc["folder_id"] for f in visible_folders(con,user)):
+        raise WebError(404, "자료를 찾을 수 없습니다.")
+
+
 def document(con, doc_id):
     return find(con, """SELECT d.*,f.project_id,f.path,p.name project FROM documents d
-                        JOIN folders f ON f.id=d.folder_id JOIN projects p ON p.id=f.project_id WHERE d.id=?""", (doc_id,))
+                        JOIN folders f ON f.id=d.folder_id JOIN projects p ON p.id=f.project_id WHERE d.id=? AND d.id NOT IN (SELECT item FROM trash WHERE kind='doc')""", (doc_id,))
 
 
 def version(con, version_id):
@@ -152,6 +168,7 @@ def bundle(con, project_id):
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
         if linked:
             v = version(con, linked["version_id"])
+            document(con, v["document_id"])
             summary += f'<p><a href="files/{quote(v["entry"])}">{esc(v["entry"])}</a> (버전 {v["n"]})</p><ul>'
             for row in con.execute("SELECT name,data FROM assets WHERE version_id=? ORDER BY name", (v["id"],)):
                 output.writestr("files/" + row["name"], row["data"])
@@ -162,11 +179,11 @@ def bundle(con, project_id):
     return attachment(archive.getvalue(), "작업-재개.zip")
 
 
-def list_documents(con, projects, project, folder, keyword):
+def list_documents(con, projects, project, folder, keyword, folders):
     ids = [p["id"] for p in projects]
     if not ids:
         return []
-    criteria = [f'f.project_id IN ({",".join("?" for _ in ids)})']
+    criteria = ["d.id NOT IN (SELECT item FROM trash WHERE kind='doc')", f'f.project_id IN ({",".join("?" for _ in ids)})']
     params = list(ids)
     if project:
         criteria.append("f.project_id=?")
@@ -174,18 +191,21 @@ def list_documents(con, projects, project, folder, keyword):
     if folder:
         criteria.append("f.id=?")
         params.append(folder["id"])
-    select_body = "v.body" if keyword else "'' body"
-    rows = con.execute(f"""SELECT d.id,d.title,p.name project,f.path,v.n,v.created,v.filename,{select_body} FROM documents d
+    allowed = {f["id"] for f in folders}
+    select_body = "v.body || ' ' || coalesce((SELECT content FROM screen_text WHERE version_id=v.id),'') AS body" if keyword else "'' body"
+    rows = con.execute(f"""SELECT d.folder_id,d.id,d.title,p.name project,f.path,v.n,v.created,v.filename,coalesce((SELECT tags FROM labels WHERE doc=d.id),'') tags,{select_body} FROM documents d
         JOIN folders f ON f.id=d.folder_id JOIN projects p ON p.id=f.project_id
         JOIN versions v ON v.id=(SELECT id FROM versions WHERE document_id=d.id ORDER BY n DESC LIMIT 1)
         WHERE {' AND '.join(criteria)} ORDER BY v.id DESC""", params)
     needle = normalize(keyword)
     matches = []
     for row in rows:
+        if row["folder_id"] not in allowed:
+            continue
         doc = dict(row)
         content = normalize(doc.pop("body"))
         index = content.find(needle) if needle else -1
-        if needle and index < 0 and needle not in normalize(doc["title"]):
+        if needle and index < 0 and needle not in normalize(doc["title"] + " " + doc["tags"] + " " + doc["filename"]):
             continue
         if index >= 0:
             doc["excerpt"] = content[max(0, index - 40):index + len(needle) + 70].strip()
@@ -202,9 +222,9 @@ def api(env, con, path, method):
         raise WebError(401, "에이전트 인증이 필요합니다.")
     if path == "/api/folders" and method == "GET":
         folders = con.execute("""SELECT f.id,f.path,p.name project FROM folders f JOIN projects p ON p.id=f.project_id
-                                 WHERE p.id=? ORDER BY f.path""", (token["project_id"],))
+                                 WHERE p.id=? AND f.id NOT IN (SELECT item FROM trash WHERE kind='folder') ORDER BY f.path""", (token["project_id"],))
         return as_json([dict(f) for f in folders])
-    if path != "/api/upload" or method != "POST":
+    if path not in {"/api/upload", "/api/import"} or method != "POST":
         raise WebError(404, "요청을 찾을 수 없습니다.")
     if not env.get("CONTENT_TYPE", "").startswith("application/json"):
         raise WebError(415, "JSON 요청이 필요합니다.")
@@ -217,6 +237,22 @@ def api(env, con, path, method):
         raise ValueError("요청 ID가 필요합니다.")
     content_hash = hashlib.sha256(payload).hexdigest()
     con.execute("BEGIN IMMEDIATE")
+    if path == "/api/import":
+        prior = con.execute("SELECT * FROM imports WHERE token_hash=? AND request_id=?", (key, receipt)).fetchone()
+        if prior:
+            if prior["digest"] != content_hash:
+                raise WebError(409, "이미 다른 요청에서 사용한 ID입니다.")
+            tid = prior["task_id"]
+        else:
+            folder = find(con, """SELECT * FROM folders WHERE id=? AND project_id=?
+                AND id NOT IN (SELECT item FROM trash WHERE kind='folder')""", (number(data.get("folder")), token["project_id"]))
+            items = data.get("sources")
+            if not isinstance(items, list) or not items:
+                raise ValueError("폴더에 등록할 소스가 없습니다.")
+            link = archive.import_files(con,folder,[decode_file(item) for item in items],token)
+            tid = int(link.rsplit("=",1)[1])
+            con.execute("INSERT INTO imports VALUES(?,?,?,?)",(key,receipt,content_hash,tid))
+        return as_json({"task":tid,"url":f"{APP_ORIGIN}/archive/tasks?task={tid}"},200 if prior else 201)
     prior = con.execute("SELECT * FROM receipts WHERE token_hash=? AND request_id=?", (key, receipt)).fetchone()
     if prior and prior["digest"] != content_hash:
         raise WebError(409, "이 요청 ID로 다른 파일을 이미 올렸습니다.")
@@ -255,6 +291,11 @@ def app_route(env, con):
         file = ROOT / path[8:]
         kind = "text/css" if file.suffix == ".css" else "text/javascript"
         return response(file.read_bytes(), kind=kind)
+    if path.startswith("/static/vs/") and method == "GET":
+        file = (ROOT / path[8:]).resolve()
+        if not file.is_relative_to((ROOT / "vs").resolve()) or not file.is_file():
+            raise WebError(404, "편집기 파일이 없습니다.")
+        return response(file.read_bytes(), kind="text/javascript" if file.suffix == ".js" else mimetypes.guess_type(file.name)[0] or "application/octet-stream")
     raw, user = session(env, con)
     csrf = signed(raw)
     if method == "POST" and env.get("HTTP_ORIGIN") not in (None, APP_ORIGIN):
@@ -283,9 +324,11 @@ def app_route(env, con):
     params = query(env)
     projects = con.execute("""SELECT * FROM projects WHERE ? OR id IN
         (SELECT project_id FROM grants WHERE user_id=?) ORDER BY name""", (user["admin"], user["id"])).fetchall()
-    folders = con.execute("""SELECT f.*,p.name project FROM folders f JOIN projects p ON p.id=f.project_id
-        WHERE ? OR p.id IN (SELECT project_id FROM grants WHERE user_id=?) ORDER BY p.name,f.path""",
-                          (user["admin"], user["id"])).fetchall()
+    folders = visible_folders(con,user)
+    full = {p["id"] for p in projects}
+    visible = {f["project_id"] for f in folders}
+    library = list(projects) + [dict(id=pid, name=next(f["project"] for f in folders if f["project_id"] == pid))
+                                for pid in sorted(visible - full)]
     if method == "POST":
         values, files = form(env)
         if not hmac.compare_digest(values.get("csrf", "").encode(), csrf.encode()):
@@ -293,8 +336,21 @@ def app_route(env, con):
         if path == "/logout":
             con.execute("DELETE FROM sessions WHERE token=?", (digest(raw),))
             return go("/login", [cookie("", 0)])
+        if path == "/favorite":
+            doc = document(con, number(values.get("document")))
+            document_allowed(con, user, doc)
+            archive.favorite(con, user["id"], doc["id"], values)
+            return go(f"/documents/{doc['id']}")
         if not user["admin"]:
             raise WebError(403, "읽기 전용 계정입니다.")
+        if path == "/archive/capture":
+            from workbench import capture
+            return capture(con,values,files)
+        if path == "/archive/review":
+            from workbench import review
+            return review(con,values,files,user,csrf)
+        if path.startswith("/archive/"):
+            return go(archive.change(con, path, values, files, user, folders))
         if path in {"/project", "/folder"}:
             if path == "/project":
                 name = values.get("name", "").strip()[:120]
@@ -315,13 +371,39 @@ def app_route(env, con):
                 name = f'{parent["path"]}/{name}' if parent["path"] else name
             folder_path = safe_name(name)
             folder_id = ensure_folder(con, pid, folder_path)
+            if con.execute("SELECT 1 FROM trash WHERE kind='folder' AND item=?", (folder_id,)).fetchone():
+                raise ValueError("같은 이름의 폴더를 휴지통에서 복원하세요.")
             return go(f"/?project={pid}&folder={folder_id}")
+        if path == "/settings/token":
+            name = values.get("name", "").strip()
+            if not name or len(name)>100:
+                raise ValueError("에이전트 이름을 확인하세요.")
+            if values.get("revoke"):
+                con.execute("DELETE FROM tokens WHERE name=?", (name,))
+                return go("/settings")
+            pid = number(values.get("project"))
+            find(con,"SELECT id FROM projects WHERE id=?", (pid,))
+            token = secrets.token_urlsafe(36)
+            con.execute("INSERT INTO tokens VALUES(?,?,?)", (digest(token),name,pid))
+            return response(pages.layout("토큰 발급", f'<article class="document"><h1>토큰 발급</h1><p>이 화면에서 한 번만 표시됩니다. 에이전트의 DOCS_AGENT_TOKEN에 저장하세요.</p><pre class="source">{token}</pre><a href="/settings">관리로 돌아가기</a></article>', user, csrf))
         if path == "/settings/users":
             name = values.get("name", "").strip()
             password = values.get("password", "")
             if not name or len(name) > 120 or not 12 <= len(password) <= 512:
                 raise ValueError("계정 이름과 12자 이상의 비밀번호를 입력하세요.")
             con.execute("INSERT INTO users(name,password,admin) VALUES(?,?,0)", (name, password_hash(password)))
+            return go("/settings")
+        if path == "/settings/folder-access":
+            uid, fid = number(values.get("user")), number(values.get("folder"))
+            find(con,"SELECT id FROM users WHERE id=? AND admin=0",(uid,))
+            if values.get("action") == "grant":
+                if not any(f["id"]==fid and f["path"] for f in folders):
+                    raise ValueError("하위 폴더를 선택하세요.")
+                con.execute("INSERT OR IGNORE INTO folder_grants VALUES(?,?)", (uid,fid))
+            elif values.get("action") == "revoke":
+                con.execute("DELETE FROM folder_grants WHERE user_id=? AND folder_id=?", (uid,fid))
+            else:
+                raise ValueError("권한 변경 요청을 확인하세요.")
             return go("/settings")
         if path == "/settings/access":
             uid = number(values.get("user"))
@@ -343,7 +425,7 @@ def app_route(env, con):
             if not any(values.get(k, "").strip() for k in ("done", "verification", "next")):
                 raise ValueError("작업 기록을 입력하세요.")
             related = number(values["version"]) if values.get("version") else None
-            if related:
+            if related is not None:
                 related_doc = document(con, version(con, related)["document_id"])
                 if related_doc["project_id"] != pid:
                     raise WebError(404, "이 프로젝트에 속한 문서 버전을 선택하세요.")
@@ -360,62 +442,87 @@ def app_route(env, con):
             return go(f"/documents/{doc_id}", [("Set-Cookie", f"last_folder={folder['id']}; Path=/; SameSite=Strict")])
         if matched := re.fullmatch(r"/documents/(\d+)/edit", path):
             doc = document(con, int(matched[1]))
-            project_allowed(con, user, doc["project_id"])
+            document_allowed(con, user, doc)
             folder = find(con, "SELECT * FROM folders WHERE id=? AND project_id=?",
                           (number(values.get("folder")), doc["project_id"]))
             title = values.get("title", "").strip()[:160]
             if not title:
                 raise ValueError("문서 제목을 입력하세요.")
+            if not any(f["id"] == folder["id"] for f in folders):
+                raise ValueError("휴지통에 있는 폴더입니다.")
             con.execute("UPDATE documents SET title=?,folder_id=? WHERE id=?", (title, folder["id"], doc["id"]))
             return go(f"/documents/{doc['id']}")
     if method != "GET":
         raise WebError(404, "화면을 찾을 수 없습니다.")
+    if path == "/archive/photo" and user["admin"]:
+        photo = find(con,"SELECT * FROM captures WHERE id=?",(number(params.get("id")),))
+        document(con,version(con,photo["version_id"])["document_id"])
+        return response(photo["image"],kind="image/png")
+    if path == "/archive/trash" and user["admin"]:
+        from storage import purge_trash
+        purge_trash(con)
+    if path.startswith("/archive/"):
+        return archive.screen(con, path, params, user, csrf, projects, folders)
     if path == "/settings" and user["admin"]:
         readers = con.execute("SELECT id,name FROM users WHERE admin=0 ORDER BY name").fetchall()
         grants = con.execute("""SELECT g.user_id,g.project_id,u.name user,p.name project FROM grants g
                                JOIN users u ON u.id=g.user_id JOIN projects p ON p.id=g.project_id
                                ORDER BY u.name,p.name""").fetchall()
-        return response(pages.settings(user, csrf, projects, readers, grants))
+        tokens = con.execute("SELECT t.name,p.name project FROM tokens t JOIN projects p ON p.id=t.project_id ORDER BY t.name").fetchall()
+        scoped = con.execute("""SELECT g.*,u.name user,p.name project,f.path FROM folder_grants g
+            JOIN users u ON g.user_id=u.id JOIN folders f ON g.folder_id=f.id JOIN projects p ON f.project_id=p.id""")
+        return response(pages.settings(user, csrf, projects, readers, grants, tokens, folders, scoped))
     if path == "/":
         project = find(con, "SELECT * FROM projects WHERE id=?", (number(params["project"]),)) if "project" in params else None
         folder = find(con, "SELECT * FROM folders WHERE id=?", (number(params["folder"]),)) if "folder" in params else None
-        if folder and (not project or folder["project_id"] != project["id"]):
+        if folder and (not project or folder["project_id"] != project["id"] or folder["id"] not in {f["id"] for f in folders}):
             raise WebError(404, "폴더를 찾을 수 없습니다.")
-        if project:
+        if project and project["id"] not in visible:
             project_allowed(con, user, project["id"])
         keyword = params.get("q", "").strip()[:160]
-        docs = list_documents(con, projects, project, folder, keyword)
+        docs = list_documents(con, library, project, folder, keyword, folders)
+        if params.get("favorites"):
+            starred = {row[0] for row in con.execute("SELECT doc FROM favorites WHERE user=?", (user["id"],))}
+            docs = [doc for doc in docs if doc["id"] in starred]
+        elif params.get("recent"):
+            opened = {row["doc"]:row["opened"] for row in con.execute("SELECT doc,opened FROM views WHERE user=?", (user["id"],))}
+            docs = sorted((d for d in docs if d["id"] in opened), key=lambda d:opened[d["id"]], reverse=True)
         notes = con.execute(NOTES_SQL + " WHERE n.project_id=? ORDER BY n.id DESC LIMIT 100",
-                            (project["id"],)).fetchall() if project else []
+                            (project["id"],)).fetchall() if project and project["id"] in full else []
         last = SimpleCookie(env.get("HTTP_COOKIE", "")).get("last_folder")
         active = next((f["id"] for f in folders if last and str(f["id"]) == last.value), None)
         related_versions = []
         if user["admin"] and project and not keyword and (not folder or not folder["path"]):
             related_versions = con.execute("""SELECT v.id,v.n,d.title FROM versions v
                 JOIN documents d ON d.id=v.document_id JOIN folders f ON f.id=d.folder_id
-                WHERE f.project_id=? ORDER BY v.id DESC LIMIT 100""", (project["id"],)).fetchall()
-        return response(pages.home(user, csrf, projects, folders, project, folder, notes, docs, keyword,
-                                   last_folder=active, related_versions=related_versions))
+                WHERE f.project_id=? AND d.id NOT IN (SELECT item FROM trash WHERE kind='doc') ORDER BY v.id DESC LIMIT 100""", (project["id"],)).fetchall()
+        return response(pages.home(user, csrf, library, folders, project, folder, notes, docs, keyword,
+                                   last_folder=active, related_versions=related_versions,
+                                   view="즐겨찾기" if params.get("favorites") else "최근 열람" if params.get("recent") else "",
+                                   pending=archive.pending_tasks(con,user) if not project and not params else ""))
     if matched := re.fullmatch(r"/documents/(\d+)", path):
         doc = document(con, int(matched[1]))
-        project_allowed(con, user, doc["project_id"])
+        document_allowed(con, user, doc)
         versions = con.execute("SELECT id,document_id,n,filename,entry,author,created FROM versions WHERE document_id=? ORDER BY n DESC",
                                (doc["id"],)).fetchall()
         selected = number(params["version"]) if "version" in params else versions[0]["id"]
         ver = next((v for v in versions if v["id"] == selected), None)
         if not ver:
             raise WebError(404, "버전을 찾을 수 없습니다.")
+        con.execute("INSERT OR REPLACE INTO views(user,doc,opened) VALUES(?,?,strftime('%Y-%m-%d %H:%M:%f','now'))",
+                    (user["id"],doc["id"]))
         files = con.execute("SELECT name FROM assets WHERE version_id=? ORDER BY name", (selected,)).fetchall()
         expires = int(time.time()) + 30 * 60
         scope = f"{selected}.{expires}.{digest(raw)}"
         capability = f"{scope}.{signed(scope)}"
         preview = f"{VIEWER_ORIGIN}/view/{capability}/{quote(ver['entry'])}"
         notes = con.execute(NOTES_SQL + " WHERE n.version_id=? ORDER BY n.id DESC", (selected,)).fetchall()
-        return response(pages.document(user, csrf, doc, ver, versions, files, preview, VIEWER_ORIGIN, folders, notes))
+        return response(pages.document(user, csrf, doc, ver, versions, files, preview, VIEWER_ORIGIN, folders, notes,
+                                       archive.document_actions(con, user, csrf, doc, ver)))
     if matched := re.fullmatch(r"/versions/(\d+)/(original|source|file)", path):
         ver = version(con, int(matched[1]))
         doc = document(con, ver["document_id"])
-        project_allowed(con, user, doc["project_id"])
+        document_allowed(con, user, doc)
         if matched[2] == "original":
             data = find(con, "SELECT original FROM versions WHERE id=?", (ver["id"],))
             return attachment(data["original"], ver["filename"])
@@ -433,7 +540,17 @@ def app_route(env, con):
 
 BRIDGE = """<script>
 window.addEventListener("message", (event) => {
-  if (event.source !== window.parent || event.origin !== APP_ORIGIN || event.data?.command !== "find") return;
+  if (event.source !== window.parent || event.origin !== APP_ORIGIN) return;
+  if (event.data?.command === "snapshot") {
+    window.parent.postMessage({command:"screen-text",value:(document.body?.innerText || "").slice(0,100000)},APP_ORIGIN);
+    return;
+  }
+  if (event.data?.command === "measure") {
+    const width = Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0);
+    window.parent.postMessage({command: "width", width}, APP_ORIGIN);
+    return;
+  }
+  if (event.data?.command !== "find") return;
   const value = event.data.value;
   if (typeof value !== "string" || !value || value.length > 120) return;
   const found = window.find(value, false, false, true, false, false, false);
@@ -447,6 +564,16 @@ def viewer_route(env, con):
         raise WebError(404, "자료를 찾을 수 없습니다.")
     if env["PATH_INFO"] == "/health":
         return as_json({"status": "ok"})
+    if env["PATH_INFO"] == "/draft":
+        script = """<!doctype html><meta charset="utf-8"><style>body{margin:0}iframe{width:100%;height:100vh;border:0}</style>
+        <iframe sandbox="allow-scripts" title="HTML"></iframe><script>
+        addEventListener('message', event => {
+          if (event.origin === ORIGIN && event.source === parent && typeof event.data === "string")
+            document.querySelector('iframe').srcdoc = event.data;
+        });
+        </script>"""
+        return response(script.replace("ORIGIN",json.dumps(APP_ORIGIN)), headers=[
+            ("Content-Security-Policy", f"sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; frame-src 'self'; frame-ancestors {APP_ORIGIN}; base-uri 'none'; form-action 'none'")])
     path = env["PATH_INFO"].encode("latin-1").decode("utf-8")
     match = re.fullmatch(r"/view/(\d+)\.(\d+)\.([0-9a-f]{64})\.([0-9a-f]{64})/(.+)", path)
     if not match:
@@ -460,7 +587,7 @@ def viewer_route(env, con):
     if not user:
         raise WebError(403, "문서함에 다시 로그인하세요.")
     doc = document(con, version(con, version_id)["document_id"])
-    project_allowed(con, user, doc["project_id"])
+    document_allowed(con, user, doc)
     suffix = PurePosixPath(name).suffix.lower()
     kind = {".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
             ".html": "text/html", ".htm": "text/html"}.get(suffix) or mimetypes.guess_type(name)[0] or "application/octet-stream"
@@ -507,7 +634,7 @@ def wsgi(env, start_response, viewer=False):
             '<section class="login"><h1>이미 사용 중인 이름입니다</h1><a href="/">문서함으로</a></section>'), 409)
     if not viewer:
         headers.append(("Content-Security-Policy",
-            f"default-src 'self'; frame-src {VIEWER_ORIGIN}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"))
+            f"default-src 'self'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; frame-src {VIEWER_ORIGIN}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"))
     elif not any(name == "Content-Security-Policy" for name, _ in headers):
         headers.append(("Content-Security-Policy", "sandbox; default-src 'none'"))
     headers.extend([("X-Content-Type-Options", "nosniff"),

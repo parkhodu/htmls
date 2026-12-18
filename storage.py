@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 
 LIMIT = 24 * 1024 * 1024
 TEXT_TYPES = {".html", ".htm", ".txt", ".md", ".diff", ".patch", ".log", ".csv"}
+SOURCE_TYPES = set(".java .kt .js .jsx .ts .tsx .py .css .sql .xml .jsp .json .yaml .yml .properties .sh .gradle .vue .c .h .cpp .cs .go .rs .html .htm .md .txt .diff .patch .log .csv".split())
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT UNIQUE, password TEXT, admin INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER REFERENCES users(id), expires INTEGER);
@@ -26,6 +27,24 @@ CREATE TABLE IF NOT EXISTS assets(version_id INTEGER REFERENCES versions(id), na
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id), version_id INTEGER REFERENCES versions(id),
     done TEXT, verification TEXT, next TEXT, author TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY, name TEXT UNIQUE, project_id INTEGER REFERENCES projects(id));
+CREATE TABLE IF NOT EXISTS views(user INTEGER REFERENCES users(id), doc INTEGER REFERENCES documents(id),
+    opened TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(user,doc));
+CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id),
+    title TEXT, status TEXT, instructions TEXT, checklist TEXT, updated TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS task_versions(task INTEGER REFERENCES tasks(id), version INTEGER REFERENCES versions(id),
+    PRIMARY KEY(task,version));
+CREATE TABLE IF NOT EXISTS task_log(
+    id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks(id), author TEXT NOT NULL,
+    status TEXT NOT NULL, done TEXT NOT NULL, next TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE INDEX IF NOT EXISTS task_log_order ON task_log(task,id DESC);
+CREATE TABLE IF NOT EXISTS folder_grants(user_id INTEGER REFERENCES users(id), folder_id INTEGER REFERENCES folders(id) ON DELETE CASCADE, PRIMARY KEY(user_id,folder_id));
+CREATE TABLE IF NOT EXISTS captures(id INTEGER PRIMARY KEY, version_id INTEGER NOT NULL REFERENCES versions(id) ON DELETE CASCADE,
+    sha256 TEXT NOT NULL, image BLOB NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(version_id,sha256));
+CREATE TABLE IF NOT EXISTS screen_text(version_id INTEGER PRIMARY KEY REFERENCES versions(id) ON DELETE CASCADE, content TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS labels(doc INTEGER PRIMARY KEY REFERENCES documents(id), tags TEXT);
+CREATE TABLE IF NOT EXISTS favorites(user INTEGER REFERENCES users(id), doc INTEGER REFERENCES documents(id), PRIMARY KEY(user,doc));
+CREATE TABLE IF NOT EXISTS trash(kind TEXT, item INTEGER, batch TEXT, deleted TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(kind,item));
+CREATE TABLE IF NOT EXISTS imports(token_hash TEXT, request_id TEXT, digest TEXT, task_id INTEGER REFERENCES tasks(id), PRIMARY KEY(token_hash,request_id));
 CREATE TABLE IF NOT EXISTS receipts(token_hash TEXT, request_id TEXT, digest TEXT, document_id INTEGER, version_id INTEGER, PRIMARY KEY(token_hash,request_id));
 """
 
@@ -52,10 +71,33 @@ def initialize():
     with database() as con:
         con.execute("PRAGMA journal_mode = WAL")
         con.executescript(SCHEMA)
+        purge_trash(con)
         # Older installations could save a full path without its parent rows.
         nested = con.execute("SELECT project_id,path FROM folders WHERE instr(path,'/') > 0").fetchall()
         for folder in nested:
             ensure_folder(con, folder["project_id"], folder["path"])
+
+
+def purge_trash(con):
+    expired = con.execute("SELECT kind,item FROM trash WHERE deleted <= datetime('now','-30 days')").fetchall()
+    for kind, item in expired:
+        if kind != "doc":
+            continue
+        versions = "SELECT id FROM versions WHERE document_id=?"
+        con.execute(f"UPDATE notes SET version_id=NULL WHERE version_id IN ({versions})", (item,))
+        con.execute(f"DELETE FROM task_versions WHERE version IN ({versions})", (item,))
+        con.execute(f"DELETE FROM assets WHERE version_id IN ({versions})", (item,))
+        con.execute("DELETE FROM versions WHERE document_id=?", (item,))
+        con.execute("DELETE FROM receipts WHERE document_id=?", (item,))
+        con.execute("DELETE FROM favorites WHERE doc=?", (item,))
+        con.execute("DELETE FROM views WHERE doc=?", (item,))
+        con.execute("DELETE FROM labels WHERE doc=?", (item,))
+        con.execute("DELETE FROM documents WHERE id=?", (item,))
+        con.execute("DELETE FROM trash WHERE kind='doc' AND item=?", (item,))
+    for kind, item in expired:
+        if kind == "folder" and not con.execute("SELECT 1 FROM documents WHERE folder_id=?", (item,)).fetchone():
+            con.execute("DELETE FROM folders WHERE id=?", (item,))
+            con.execute("DELETE FROM trash WHERE kind='folder' AND item=?", (item,))
 
 
 def digest(value):
@@ -132,6 +174,14 @@ def unpack(filename, original, attachments=()):
     suffix = PurePosixPath(filename).suffix.lower()
     if len(original) + sum(len(data) for _, data in attachments) > LIMIT:
         raise ValueError("파일 용량은 합계 24MB까지 가능합니다.")
+    if suffix in SOURCE_TYPES - {".html", ".htm"}:
+        assets = {filename: original}
+        for name, data in attachments:
+            name = posixpath.basename(safe_name(name))
+            if PurePosixPath(name).suffix.lower() not in TEXT_TYPES or "attachments/" + name in assets:
+                raise ValueError("첨부 파일 형식 또는 이름을 확인하세요.")
+            assets["attachments/" + name] = data
+        return filename, filename, filename, "\\n".join(text(data) for data in assets.values()), assets
     if suffix in {".html", ".htm"}:
         entry = filename
         assets = {entry: original}
@@ -159,7 +209,7 @@ def unpack(filename, original, attachments=()):
         else:
             raise ValueError("ZIP의 시작 문서를 하나의 index.html로 지정하세요.")
     else:
-        raise ValueError("HTML 또는 ZIP을 선택하세요.")
+        raise ValueError("HTML, 소스 파일 또는 ZIP을 선택하세요.")
     for name, data in attachments:
         name = posixpath.basename(safe_name(name))
         if PurePosixPath(name).suffix.lower() not in TEXT_TYPES - {".html", ".htm"}:
@@ -194,6 +244,9 @@ def write_note(con, project_id, values, author, version_id=None):
 
 
 def upload(con, folder, filename, original, attachments, values, author, document_id=None):
+    if con.execute("SELECT 1 FROM trash WHERE (kind='folder' AND item=?) OR (kind='doc' AND item=?)",
+                   (folder["id"], document_id)).fetchone():
+        raise ValueError("먼저 휴지통에서 복원하세요.")
     filename, entry, inferred_title, body, assets = unpack(filename, original, attachments)
     if document_id:
         found = con.execute("SELECT folder_id FROM documents WHERE id=?", (document_id,)).fetchone()

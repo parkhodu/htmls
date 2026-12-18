@@ -13,7 +13,7 @@ from storage import LIMIT
 
 UPLOAD_FIELDS = {
     "folder": {"type": "integer", "description": "list_folders에서 확인한 정확한 폴더 ID"},
-    "file": {"type": "string", "description": "이 PC의 HTML 또는 ZIP 절대 경로"},
+    "file": {"type": "string", "description": "이 PC의 HTML, 소스 파일 또는 ZIP 절대 경로"},
     "attachments": {"type": "array", "items": {"type": "string"}, "description": "Markdown, DIFF, 패치, 텍스트 경로"},
     "title": {"type": "string"},
     "done": {"type": "string", "description": "변경 내용"},
@@ -23,9 +23,12 @@ UPLOAD_FIELDS = {
     "document": {"type": "integer", "description": "사용자가 새 버전 등록을 요청한 기존 문서 ID"},
 }
 TOOLS = [
+    {"name":"upload_source_folder","description":"지정한 로컬 소스 폴더를 한 작업 건으로 등록합니다. 같은 경로의 기존 파일은 새 버전으로 저장됩니다.",
+     "inputSchema":{"type":"object","properties":{"folder":UPLOAD_FIELDS["folder"],"directory":{"type":"string"},
+        "request_id":UPLOAD_FIELDS["request_id"]},"required":["folder","directory"],"additionalProperties":False}},
     {"name": "list_folders", "description": "이 연결이 허용된 프로젝트의 폴더를 조회합니다. 폴더나 파일 후보가 여러 개면 사용자에게 확인합니다.",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
-    {"name": "upload_document", "description": "사용자가 올리라고 지정한 로컬 HTML 또는 ZIP을 선택한 폴더에 올립니다. 당시 작업 기록과 원본 첨부를 함께 등록할 수 있습니다.",
+    {"name": "upload_document", "description": "사용자가 올리라고 지정한 로컬 HTML, 소스 파일 또는 ZIP을 선택한 폴더에 올립니다. 당시 작업 기록과 원본 첨부를 함께 등록할 수 있습니다.",
      "inputSchema": {"type": "object", "properties": {k: v for k, v in UPLOAD_FIELDS.items() if k != "document"},
                      "required": ["folder", "file"], "additionalProperties": False}},
     {"name": "add_document_version", "description": "사용자가 명시한 기존 문서의 새 버전을 등록합니다.",
@@ -70,6 +73,8 @@ def local_file(filename, maximum):
     if not filename.is_absolute():
         raise ValueError("파일의 절대 경로를 입력하세요.")
     path = filename.resolve(strict=True)
+    if any(p.lower() in {".git", "node_modules", "build", "dist"} or p.lower().startswith(".env") for p in path.parts):
+        raise ValueError("환경 설정과 빌드 폴더는 제외됩니다.")
     if not path.is_file() or not any(path.is_relative_to(root) for root in roots):
         raise ValueError("허용된 작업 폴더 안의 파일을 선택하세요.")
     with path.open("rb") as source:
@@ -82,6 +87,32 @@ def local_file(filename, maximum):
 def call_tool(name, args):
     if name == "list_folders":
         return request("/api/folders")
+    if name == "upload_source_folder":
+        from storage import SOURCE_TYPES
+        folder = Path(args["directory"])
+        if not folder.is_absolute() or not folder.is_dir():
+            raise ValueError("로컬 소스 폴더의 절대 경로가 필요합니다.")
+        folder = folder.resolve()
+        roots = [Path(p).resolve() for p in os.getenv("DOCS_UPLOAD_ROOTS", str(Path.cwd())).split(os.pathsep) if p]
+        if not any(folder.is_relative_to(root) for root in roots):
+            raise ValueError("허용된 작업 폴더를 지정하세요.")
+        files = []
+        remaining = LIMIT
+        for current, dirs, names in os.walk(folder):
+            dirs[:] = sorted(d for d in dirs if d.lower() not in {".git","node_modules","dist","build","target",".venv","__pycache__"}
+                              and not d.lower().startswith(".env") and not (Path(current)/d).is_symlink())
+            for filename in sorted(names):
+                path = Path(current)/filename
+                if path.suffix.lower() not in SOURCE_TYPES or filename.lower().startswith(".env") or path.is_symlink():
+                    continue
+                if len(files) >= 500:
+                    raise ValueError("폴더 파일이 500개를 초과합니다.")
+                item,size = local_file(path,remaining)
+                remaining -= size
+                item["filename"] = path.relative_to(folder.parent).as_posix()
+                files.append(item)
+        data = {"request_id":args.get("request_id") or uuid.uuid4().hex,"folder":args["folder"],"sources":files}
+        return request("/api/import",data)
     if name not in {"upload_document", "add_document_version"}:
         raise ValueError("알 수 없는 도구입니다.")
     if type(args.get("folder")) is not int or args["folder"] <= 0:

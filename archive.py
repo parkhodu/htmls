@@ -1,0 +1,504 @@
+import difflib
+import hashlib
+import io
+import json
+import secrets
+import zipfile
+from pathlib import Path, PurePosixPath
+
+from pages import h, hidden, layout
+from storage import LIMIT, SOURCE_TYPES, ensure_folder, safe_name, text, upload
+
+STATES = ("준비", "작업 중", "검증 대기", "검증 완료", "완료", "보류", "오류 발생")
+EXCLUDED = {".git", "build", "node_modules", "target", "dist", ".venv", "__pycache__"}
+
+
+def pending_tasks(con, user):
+    rows = con.execute("""SELECT t.id,t.title,t.status,p.name FROM tasks t JOIN projects p ON p.id=t.project_id
+        WHERE t.status<>'완료' AND (? OR p.id IN (SELECT project_id FROM grants WHERE user_id=?))
+        ORDER BY t.updated DESC,t.id DESC LIMIT 5""",(user["admin"],user["id"]))
+    items = "".join(f'<li><a href="/archive/tasks?task={r["id"]}">{h(r["title"])}</a> / {h(r["name"])} / {r["status"]}</li>' for r in rows)
+    return f'<details open class="resume adaptive"><summary>진행 중인 작업</summary><h2>진행 중인 작업</h2><ul>{items}</ul></details>' if items else ""
+
+
+def favorite(con, uid, doc, values):
+    if values.get("remove"):
+        con.execute("DELETE FROM favorites WHERE user=? AND doc=?", (uid, doc))
+    else:
+        con.execute("INSERT OR IGNORE INTO favorites VALUES(?,?)", (uid, doc))
+
+
+def post(action, csrf, caption, **fields):
+    inputs = "".join(hidden(key, value) for key, value in fields.items())
+    return f'<form method="post" action="{action}">{hidden("csrf",csrf)}{inputs}<button>{h(caption)}</button></form>'
+
+
+def document_actions(con, user, csrf, doc, ver):
+    did = doc["id"]
+    starred = con.execute("SELECT 1 FROM favorites WHERE user=? AND doc=?", (user["id"], did)).fetchone()
+    star = post("/favorite", csrf, "즐겨찾기 해제" if starred else "즐겨찾기", document=did, remove="1" if starred else "")
+    tags = con.execute("SELECT tags FROM labels WHERE doc=?", (did,)).fetchone()
+    labels = tags[0] if tags else ""
+    vid = ver["id"]
+    action = f'<a href="/archive/editor?version={vid}">소스 편집 및 비교</a>' + star
+    if user["admin"]:
+        action += f"""<details><summary>태그 편집</summary><form action="/archive/tags" method="post">
+        {hidden("csrf",csrf)}{hidden("document",did)}<input name="tags" aria-label="태그" value="{h(labels)}" maxlength="300">
+        <button>저장</button></form></details>"""
+        action += f"""<details><summary>버전 메모</summary><form class="stack" method="post" action="/note">
+        {hidden("csrf",csrf)}{hidden("project",doc["project_id"])}{hidden("version",vid)}
+        <label>변경 내용<textarea name="done" required></textarea></label><label>다음 할 일<textarea name="next"></textarea></label>
+        <button>메모 저장</button></form></details>"""
+        action += post("/archive/trash", csrf, "휴지통으로", kind="doc", item=did)
+        if ver["entry"].lower().endswith((".htm",".html")):
+            snapshot = con.execute("SELECT content FROM screen_text WHERE version_id=?", (vid,)).fetchone()
+            action += f"""<details><summary>실행 화면 통합검색</summary>
+            <form class="stack" action="/archive/screen" method="post">{hidden("csrf",csrf)}{hidden("version",vid)}
+            <button type="button" id="capture-text">현재 화면 글자 가져오기</button>
+            <label>검색에 포함할 글자 (비우고 저장하면 삭제)<textarea rows="6" name="content" id="snapshot" maxlength="100000">{h(snapshot[0] if snapshot else "")}</textarea></label>
+            <button>검색 내용 저장</button></form></details>"""
+    code = ""
+    if not ver["entry"].lower().endswith((".html", ".htm")):
+        source = con.execute("SELECT data FROM assets WHERE version_id=? AND name=?", (vid, ver["entry"])).fetchone()
+        code = f'<pre class="source">{h(text(source[0]))}</pre>'
+    return f'<div class="links">{action}</div><p>{h(labels)}</p>', code
+
+
+def file_data(con, vid):
+    row = con.execute("""SELECT a.data FROM assets a JOIN versions v ON v.id=a.version_id
+                       WHERE v.id=? AND a.name=v.entry""", (vid,)).fetchone()
+    return text(row[0]) if row else ""
+
+
+def editor(con, user, csrf, params):
+    from app import document, version, document_allowed, number
+    ver = version(con, number(params.get("version")))
+    doc = document(con, ver["document_id"])
+    document_allowed(con, user, doc)
+    history = con.execute("SELECT id,n FROM versions WHERE document_id=? ORDER BY n DESC", (doc["id"],)).fetchall()
+    prior = next((row["id"] for row in history if row["n"] < ver["n"]), ver["id"])
+    base = number(params.get("base", prior))
+    if base not in {row["id"] for row in history}:
+        raise ValueError("같은 문서의 버전을 선택하세요.")
+    versions = "".join(f'<option value="{row["id"]}" {"selected" if row["id"] == base else ""}>버전 {row["n"]}</option>' for row in history)
+    vid = ver["id"]
+    controls = ""
+    if user["admin"]:
+        controls = f'<label>수정 사유 <input name="done" maxlength="500"></label><button class="primary">새 버전 저장</button>'
+        if vid != history[0]["id"]:
+            controls += '<button name="restore" value="1">이 버전 그대로 복원</button>'
+    photos = ""
+    if user["admin"]:
+        from workbench import photo_panel
+        photos = photo_panel(con,vid,csrf)
+    before = file_data(con,base)
+    after = file_data(con,vid)
+    changes = ""
+    if before != after:
+        lines = difflib.unified_diff(before.splitlines(),after.splitlines(), "기준 버전", "선택한 버전",lineterm="")
+        changes = "".join(f'<span class="{"added" if line.startswith("+") else "removed" if line.startswith("-") else "context"}">{h(line)}</span>\\n' for line in lines)
+        changes = f'<details open><summary>변경 내역</summary><pre class="source">{changes}</pre></details>'
+    preview = ""
+    if ver["entry"].lower().endswith((".html", ".htm")):
+        from app import VIEWER_ORIGIN
+        preview = f'<details id="live"><summary>HTML 실시간 미리보기</summary><iframe class="preview" sandbox="allow-scripts" title="편집 미리보기" src="{h(VIEWER_ORIGIN)}/draft"></iframe></details>'
+    return layout("소스 편집", f"""<article class="document">
+    <a href="/documents/{doc["id"]}?version={vid}">문서로 돌아가기</a><h1>{h(ver["entry"])}</h1>
+    <form class="links toolbar" method="get">{hidden("version",vid)}
+    <label>비교 기준 <select name="base">{versions}</select></label><button>비교</button>
+    <span>선택한 버전 {ver["n"]}</span></form>
+    {photos}<form method="post" action="/archive/save" class="stack" id="edit-source">
+    {hidden("csrf",csrf)}{hidden("version",vid)}{hidden("head",history[0]["id"])}
+    <div id="monaco" hidden></div>
+    <div class="split" id="fallback"><label>기준 파일<textarea readonly id="base">{h(before)}</textarea></label>
+    <label>선택한 파일<textarea id="source" name="content" data-name="{h(ver["entry"])}"
+    {"" if user["admin"] else "readonly"}>{h(after)}</textarea></label></div>
+    <div class="links">{controls}</div></form>{preview}{changes}<script defer src="/static/editor.js"></script></article>""", user, csrf)
+
+
+def save(con, fields, user):
+    from app import document, find, number, version
+    ver = version(con, number(fields.get("version")))
+    doc = document(con, ver["document_id"])
+    head = find(con, "SELECT id FROM versions WHERE document_id=? ORDER BY n DESC LIMIT 1", (doc["id"],))
+    if number(fields.get("head")) != head["id"]:
+        raise ValueError("편집 중 최신 버전이 변경됐습니다. 원본을 다시 확인하세요.")
+    assets = dict(con.execute("SELECT name,data FROM assets WHERE version_id=?", (ver["id"],)))
+    original = find(con, "SELECT original FROM versions WHERE id=?", (ver["id"],))[0]
+    if fields.get("restore"):
+        fields["done"] = f'버전 {ver["n"]} 복원'
+    else:
+        content = fields["content"].replace("\r\n", "\n")
+        old = text(assets[ver["entry"]])
+        if "\r\n" in old:
+            content = content.replace("\n", "\r\n")
+        assets[ver["entry"]] = content.encode("utf-8")
+        original = assets[ver["entry"]]
+        if ver["filename"].lower().endswith(".zip"):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as out:
+                for name, data in assets.items():
+                    if not name.startswith("attachments/"):
+                        out.writestr(name, data)
+            original = buffer.getvalue()
+    extras = [(name.split("/",1)[1], raw) for name, raw in assets.items() if name.startswith("attachments/")]
+    folder = find(con, "SELECT * FROM folders WHERE id=?", (doc["folder_id"],))
+    upload(con, folder, ver["filename"], original, extras, fields, user["name"], doc["id"])
+    return f'/documents/{doc["id"]}'
+
+
+def import_files(con, folder, sources, user):
+    count = 0
+    if len(sources) > 500 or sum(len(data) for _, data in sources) > LIMIT:
+        raise ValueError("폴더는 소스 500개, 24MB까지 등록할 수 있습니다.")
+    imported = set()
+    for name, raw in sources:
+        path = PurePosixPath(safe_name(name))
+        if any(part.lower() in EXCLUDED or part.lower().startswith(".env") for part in path.parts):
+            continue
+        if path.suffix.lower() not in SOURCE_TYPES:
+            continue
+        if str(path).casefold() in imported:
+            raise ValueError("업로드한 폴더에 같은 경로가 중복됩니다.")
+        imported.add(str(path).casefold())
+        target = "/".join(filter(None, [folder["path"], *path.parts[:-1]]))
+        fid = ensure_folder(con, folder["project_id"], target) if target else folder["id"]
+        parent = con.execute("SELECT * FROM folders WHERE id=?", (fid,)).fetchone()
+        if con.execute("SELECT 1 FROM trash WHERE kind='folder' AND item=?", (fid,)).fetchone():
+            raise ValueError("같은 경로의 폴더를 휴지통에서 먼저 복원하세요.")
+        existing = con.execute("""SELECT d.id FROM documents d JOIN versions v ON v.document_id=d.id
+            WHERE d.folder_id=? AND v.filename=? AND d.id NOT IN (SELECT item FROM trash WHERE kind='doc')
+            AND v.n=(SELECT max(n) FROM versions WHERE document_id=d.id)""", (fid, path.name)).fetchall()
+        if len(existing) > 1:
+            raise ValueError("같은 폴더에 이름이 같은 문서가 여러 개 있습니다.")
+        _, vid = upload(con, parent, path.name, raw, [], {}, user["name"], existing[0][0] if existing else None)
+        if not count:
+            tid = con.execute("INSERT INTO tasks(project_id,title,status,instructions,checklist) VALUES(?,?,?,'','')",
+                              (folder["project_id"], f"폴더 업로드 {path.parts[0]}", STATES[0])).lastrowid
+        con.execute("INSERT INTO task_versions VALUES(?,?)", (tid, vid))
+        count += 1
+    if not count:
+        raise ValueError("지원하는 소스 파일이 없습니다.")
+    return f"/archive/tasks?task={tid}"
+
+
+def change(con, path, fields, files, user, folders):
+    from app import document, find, number, version
+    con.execute("BEGIN IMMEDIATE")
+    if path == "/archive/screen":
+        vid = number(fields.get("version"))
+        doc = document(con, version(con,vid)["document_id"])
+        value = fields.get("content","").strip()[:100000]
+        if value:
+            con.execute("INSERT OR REPLACE INTO screen_text VALUES(?,?)", (vid,value))
+        else:
+            con.execute("DELETE FROM screen_text WHERE version_id=?", (vid,))
+        return f'/documents/{doc["id"]}?version={vid}'
+    if path == "/archive/save":
+        return save(con, fields, user)
+    if path == "/archive/import":
+        folder = next((f for f in folders if f["id"] == number(fields.get("folder"))), None)
+        if not folder:
+            raise ValueError("대상 폴더를 확인하세요.")
+        return import_files(con, folder, files.get("sources", []), user)
+    if path == "/archive/tags":
+        doc = document(con, number(fields.get("document")))
+        con.execute("INSERT OR REPLACE INTO labels VALUES(?,?)", (doc["id"],fields.get("tags","").strip()[:300]))
+        return f'/documents/{doc["id"]}'
+    if path == "/archive/trash":
+        kind, item = fields.get("kind"), number(fields.get("item"))
+        batch = secrets.token_hex(12)
+        if kind == "doc":
+            document(con, item)
+            con.execute("INSERT INTO trash(kind,item,batch) VALUES('doc',?,?)", (item,batch))
+        elif kind == "folder":
+            root = find(con, "SELECT * FROM folders WHERE id=? AND path<>''", (item,))
+            for row in folders:
+                if row["project_id"] == root["project_id"] and (row["id"] == item or row["path"].startswith(root["path"] + "/")):
+                    con.execute("INSERT INTO trash(kind,item,batch) VALUES('folder',?,?)", (row["id"],batch))
+                    con.execute("""INSERT OR IGNORE INTO trash(kind,item,batch) SELECT 'doc',id,?
+                                   FROM documents WHERE folder_id=?""", (batch,row["id"]))
+        else:
+            raise ValueError("휴지통 대상을 확인하세요.")
+        return "/archive/trash"
+    if path == "/archive/recover":
+        batch = fields.get("batch")
+        hidden_parents = con.execute("""SELECT DISTINCT parent.batch FROM trash t
+            LEFT JOIN documents d ON t.kind='doc' AND d.id=t.item
+            JOIN folders f ON f.id=CASE WHEN t.kind='folder' THEN t.item ELSE d.folder_id END
+            JOIN folders a ON a.project_id=f.project_id AND (a.id=f.id OR substr(f.path,1,length(a.path)+1)=a.path||'/')
+            JOIN trash parent ON parent.kind='folder' AND parent.item=a.id
+            WHERE t.batch=? AND parent.batch<>?""", (batch,batch)).fetchall()
+        if hidden_parents:
+            raise ValueError("상위 폴더를 먼저 복원하세요.")
+        con.execute("DELETE FROM trash WHERE batch=?", (batch,))
+        return "/archive/trash"
+    if path == "/archive/continue":
+        tid = number(fields.get("task"))
+        task = find(con, "SELECT * FROM tasks WHERE id=?", (tid,))
+        files = task_files(con, tid)
+        changed = changed_files(con, tid)
+        validate_delta(con, tid, files, changed, fields)
+        new_id = con.execute("""INSERT INTO tasks(project_id,title,status,instructions,checklist)
+            VALUES(?,?,?,?,?)""", (task["project_id"], task["title"][:145] + f" (작업 {tid} 후속)",
+                                   STATES[0], task["instructions"], task["checklist"])).lastrowid
+        updates = {f["base_id"]: f["id"] for f in changed}
+        con.executemany("INSERT INTO task_versions VALUES(?,?)",
+                        [(new_id, updates.get(f["id"], f["id"])) for f in files])
+        last = con.execute("SELECT next FROM task_log WHERE task=? ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+        con.execute("INSERT INTO task_log(task,author,status,done,next) VALUES(?,?,?,?,?)",
+                    (new_id, user["name"], STATES[0], f"작업 {tid}에서 수정본 {len(changed)}개 반영", last[0] if last else ""))
+        return f"/archive/tasks?task={new_id}"
+    if path == "/archive/progress":
+        tid = number(fields.get("task"))
+        task = find(con, "SELECT * FROM tasks WHERE id=?", (tid,))
+        done, upcoming = (fields.get(key, "").strip() for key in ("done", "next"))
+        if not done or max(len(done), len(upcoming)) > 4000:
+            raise ValueError("작업 내용을 입력하고 각 항목을 4,000자 이내로 작성하세요.")
+        con.execute("INSERT INTO task_log(task,author,status,done,next) VALUES(?,?,?,?,?)",
+                    (tid, user["name"], task["status"], done, upcoming))
+        con.execute("UPDATE tasks SET updated=CURRENT_TIMESTAMP WHERE id=?", (tid,))
+        return f"/archive/tasks?task={tid}"
+    if path == "/archive/restore-task":
+        tid = number(fields.get("task"))
+        task = find(con, "SELECT * FROM tasks WHERE id=?", (tid,))
+        files_to_restore = task_files(con, tid)
+        total = con.execute("SELECT count(*) FROM task_versions WHERE task=?", (tid,)).fetchone()[0]
+        if not files_to_restore or len(files_to_restore) != total:
+            raise ValueError("휴지통에 있는 문서를 먼저 복원한 후 작업을 복원하세요.")
+        if len({v["document_id"] for v in files_to_restore}) != total:
+            raise ValueError("문서별로 복원할 버전을 하나씩 지정하세요.")
+        new_task = con.execute("INSERT INTO tasks(project_id,title,status,instructions,checklist) VALUES(?,?,?,?,?)",
+            (task["project_id"],task["title"]+" 복원",STATES[0],task["instructions"],task["checklist"])).lastrowid
+        for row in files_to_restore:
+            doc = document(con, row["document_id"])
+            head = find(con,"SELECT id FROM versions WHERE document_id=? ORDER BY n DESC LIMIT 1",(doc["id"],))
+            save(con, {"version":str(row["id"]), "head":str(head["id"]), "restore":"1"}, user)
+            latest = find(con,"SELECT id FROM versions WHERE document_id=? ORDER BY n DESC LIMIT 1",(doc["id"],))
+            con.execute("INSERT INTO task_versions VALUES(?,?)", (new_task,latest["id"]))
+        return f"/archive/tasks?task={new_task}"
+    if path == "/archive/task":
+        pid = number(fields.get("project"))
+        find(con, "SELECT id FROM projects WHERE id=?", (pid,))
+        title = fields.get("title","").strip()[:160]
+        status = fields.get("status", STATES[0])
+        if not title or status not in STATES:
+            raise ValueError("제목과 상태를 확인하세요.")
+        data = (title,status,fields.get("instructions",""),fields.get("checklist",""))
+        if fields.get("task"):
+            tid = number(fields["task"])
+            find(con, "SELECT id FROM tasks WHERE id=? AND project_id=?", (tid,pid))
+            con.execute("UPDATE tasks SET title=?,status=?,instructions=?,checklist=?,updated=CURRENT_TIMESTAMP WHERE id=?", (*data,tid))
+        else:
+            tid = con.execute("INSERT INTO tasks(project_id,title,status,instructions,checklist) VALUES(?,?,?,?,?)", (pid,*data)).lastrowid
+        if fields.get("version"):
+            vid = number(fields["version"])
+            doc = document(con, version(con, vid)["document_id"])
+            if doc["project_id"] != pid:
+                raise ValueError("작업과 같은 프로젝트에 있는 파일을 선택하세요.")
+            con.execute("INSERT OR IGNORE INTO task_versions VALUES(?,?)", (tid,vid))
+        if fields.get("unlink"):
+            con.execute("DELETE FROM task_versions WHERE task=? AND version=?", (tid, number(fields["unlink"])))
+        return f"/archive/tasks?task={tid}"
+    raise ValueError("작업 경로를 확인하세요.")
+
+
+
+def task_files(con, tid):
+    return con.execute("""SELECT v.id,v.n,v.document_id,v.filename,f.path FROM task_versions tv
+        JOIN versions v ON v.id=tv.version JOIN documents d ON d.id=v.document_id JOIN folders f ON f.id=d.folder_id
+        WHERE tv.task=? AND d.id NOT IN (SELECT item FROM trash WHERE kind='doc') ORDER BY f.path,v.filename""", (tid,)).fetchall()
+
+
+def changed_files(con, tid):
+    # Compare original bytes, including ZIP assets and line endings.
+    return con.execute("""SELECT head.id,head.n,head.document_id,head.filename,f.path,
+        base.id AS base_id,base.n AS base_n,base.filename AS base_name
+        FROM task_versions tv JOIN versions base ON base.id=tv.version
+        JOIN documents d ON d.id=base.document_id JOIN folders f ON f.id=d.folder_id
+        JOIN tasks t ON t.id=tv.task AND t.project_id=f.project_id
+        JOIN versions head ON head.document_id=d.id AND head.n=(
+            SELECT max(n) FROM versions WHERE document_id=d.id)
+        WHERE tv.task=? AND head.n>base.n AND d.id NOT IN (SELECT item FROM trash WHERE kind='doc')
+        AND (head.filename<>base.filename OR head.original<>base.original)
+        ORDER BY f.path,head.filename,base.n""", (tid,)).fetchall()
+
+
+def revision_key(files, changed):
+    pins = [(f["id"], f["path"]) for f in files]
+    updates = [(f["base_id"], f["id"]) for f in changed]
+    return hashlib.sha256(json.dumps([pins, updates]).encode()).hexdigest()
+
+
+def validate_delta(con, tid, files, changed, params):
+    total = con.execute("SELECT count(*) FROM task_versions WHERE task=?", (tid,)).fetchone()[0]
+    if len(files) != total:
+        raise ValueError("휴지통에 있는 문서를 먼저 복원하세요.")
+    if not changed or params.get("revision") != revision_key(files, changed):
+        raise ValueError("변경 목록이 달라졌습니다. 작업 화면을 새로고침한 뒤 다시 확인하세요.")
+    if len({f["document_id"] for f in files}) != total:
+        raise ValueError("문서마다 기준 버전 하나만 연결하세요.")
+    names = {f["base_id"]: f["filename"] for f in changed}
+    paths = {(f["path"].casefold(), names.get(f["id"], f["filename"]).casefold()) for f in files}
+    if len(paths) != total:
+        raise ValueError("수정 후 같은 경로가 되는 파일이 있습니다. 이름을 확인하세요.")
+
+
+def progress_panel(con, task, user, csrf, before=None):
+    tid = task["id"]
+    rows = con.execute("""SELECT * FROM task_log WHERE task=? AND (? IS NULL OR id<?)
+                          ORDER BY id DESC LIMIT 21""", (tid, before, before)).fetchall()
+    records = [f"""<div class="record"><div class="muted">
+        <time data-utc datetime="{h(r['created'])}Z">{h(r['created'])} UTC</time>
+        {h(r['author'])} · {h(r['status'])}</div><dl><div><dt>작업 내용</dt><dd>{h(r['done'])}</dd></div>
+        <div><dt>다음 할 일</dt><dd>{h(r['next']) or '없음'}</dd></div></dl></div>""" for r in rows[:20]]
+    body = records[0] if records else ""
+    if len(records) > 1:
+        body += ("" if before else "<details><summary>이전 기록</summary>") + "".join(records[1:]) + ("" if before else "</details>")
+    if len(rows) > 20:
+        body += f'<a class="toolbar" href="?task={tid}&amp;before={rows[19]["id"]}">더 오래된 기록</a>'
+    if before:
+        return f'<section class="resume"><h2>이전 작업 기록</h2><a href="?task={tid}">최신 기록으로</a>{body}</section>'
+    if user["admin"]:
+        body += f"""<details><summary>작업 기록 남기기</summary>
+        <form class="stack" method="post" action="/archive/progress">
+        {hidden("csrf",csrf)}{hidden("task",tid)}
+        <label>작업 내용<textarea name="done" required maxlength="4000"></textarea></label>
+        <label>다음 할 일<textarea name="next" maxlength="4000"></textarea></label>
+        <button>기록 저장</button></form></details>"""
+    return '<section class="resume"><h2>작업 이어하기</h2>' + body + '</section>' if body else ""
+
+
+def export(con, task, files, *, delta=False):
+    from app import attachment
+    out = io.BytesIO()
+    manifest = []
+    changes = []
+    used = set()
+    size = 0
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for row in files:
+            name = safe_name("/".join(filter(None, [row["path"],row["filename"]])))
+            if name.casefold() in used:
+                raise ValueError("같은 경로에 여러 버전이 있습니다. 반입할 버전 하나만 선택하세요.")
+            used.add(name.casefold())
+            data = con.execute("SELECT original FROM versions WHERE id=?", (row["id"],)).fetchone()[0]
+            size += len(data)
+            if size > LIMIT:
+                raise ValueError("반입 파일은 작업별 24MB까지 선택하세요.")
+            archive.writestr("source/" + name, data)
+            manifest.append({"path":name,"version":row["n"],"sha256":hashlib.sha256(data).hexdigest()})
+            previous_n = row["base_n"] if delta else row["n"] - 1
+            previous = con.execute("SELECT id,original FROM versions WHERE document_id=? AND n=?",
+                                   (row["document_id"], previous_n)).fetchone()
+            old = file_data(con,previous["id"]) if previous else ""
+            old_name = name
+            if delta:
+                old_name = safe_name("/".join(filter(None, [row["path"], row["base_name"]])))
+                manifest[-1].update(baseVersion=previous_n, baseFilename=row["base_name"],
+                                    baseSha256=hashlib.sha256(previous["original"]).hexdigest())
+            current = file_data(con,row["id"])
+            for line in difflib.unified_diff(old.replace("\r\n","\n").splitlines(True),
+                    current.replace("\r\n","\n").splitlines(True), "a/"+old_name,"b/"+name):
+                changes.append(line.rstrip("\n"))
+                if not line.endswith("\n"):
+                    changes.append("\\ No newline at end of file")
+        latest = con.execute("SELECT * FROM task_log WHERE task=? ORDER BY id DESC LIMIT 1", (task["id"],)).fetchone()
+        if latest:
+            archive.writestr("resume.txt", f"{latest['created']} UTC · {latest['status']}\n작업 내용\n{latest['done']}\n\n다음 할 일\n{latest['next']}\n")
+        archive.writestr("manifest.json", json.dumps({"task":task["id"],"files":manifest}, ensure_ascii=False,indent=2))
+        archive.writestr("changes.diff", "\n".join(changes) + "\n")
+        archive.write(Path(__file__).with_name("offline.html"), "viewer.html")
+        for target, key in (("guide","instructions"), ("checklist","checklist")):
+            archive.writestr(target+".html", f'<!doctype html><meta charset="utf-8"><h1>{h(task["title"])}</h1><pre>{h(task[key])}</pre>')
+    suffix = "-changes" if delta else ""
+    return attachment(out.getvalue(), f'task-{task["id"]}{suffix}.zip')
+
+
+def screen(con, path, params, user, csrf, projects, folders):
+    from app import find, number, project_allowed, response
+    if path == "/archive/offline":
+        from app import attachment
+        return attachment(Path(__file__).with_name("offline.html").read_bytes(), "viewer.html")
+    if path == "/archive/editor":
+        return response(editor(con,user,csrf,params))
+    content = '<article class="document"><a href="/">문서함으로</a>'
+    if path == "/archive/trash" and user["admin"]:
+        title = "휴지통"
+        content += "<h1>휴지통</h1><p>삭제한 항목은 30일간 보관합니다.</p>"
+        groups = con.execute("""SELECT t.batch,t.deleted,group_concat(coalesce(f.path,d.title),', ') names
+            FROM trash t LEFT JOIN folders f ON t.kind='folder' AND f.id=t.item
+            LEFT JOIN documents d ON t.kind='doc' AND d.id=t.item GROUP BY t.batch ORDER BY t.deleted DESC""")
+        for group in groups:
+            restore = post("/archive/recover", csrf, "복원", batch=group["batch"])
+            content += f'<div class="links toolbar">{h(group["names"])} {h(group["deleted"])} UTC {restore}</div>'
+    elif path == "/archive/tasks" and params.get("task"):
+        task = find(con,"SELECT * FROM tasks WHERE id=?", (number(params["task"]),))
+        pid = task["project_id"]
+        project_allowed(con,user,pid)
+        tid = task["id"]
+        title = task["title"]
+        con.execute("BEGIN")
+        files = task_files(con,tid)
+        delta = params.get("export") == "changes"
+        changed = changed_files(con, tid) if delta or not params.get("export") else []
+        if params.get("export"):
+            total = con.execute("SELECT count(*) FROM task_versions WHERE task=?", (tid,)).fetchone()[0]
+            if len(files) != total:
+                raise ValueError("휴지통에 있는 문서를 먼저 복원하세요.")
+            if delta:
+                validate_delta(con, tid, files, changed, params)
+                return export(con, task, changed, delta=True)
+            return export(con,task,files)
+        content += f'<h1>{h(title)}</h1><a href="/archive/tasks">전체 작업</a> <a href="?task={tid}&amp;export=1">반입용 ZIP 다운로드</a>'
+        content += progress_panel(con, task, user, csrf, number(params["before"]) if params.get("before") else None)
+        content += f'<h2>연결 버전 이후 변경 · {len(changed)}건</h2>'
+        if changed:
+            revision = revision_key(files, changed)
+            content += f'<a class="toolbar" href="?task={tid}&amp;export=changes&amp;revision={revision}">수정본 ZIP 다운로드</a>'
+            if user["admin"]:
+                content += post("/archive/continue", csrf, "수정본을 기준으로 후속 작업 만들기", task=tid, revision=revision)
+            for row in changed:
+                name = "/".join(filter(None, (row["path"],row["filename"])))
+                content += f"""<p class="toolbar"><a href="/archive/editor?version={row['id']}&amp;base={row['base_id']}">
+                    {h(name)} · v{row['base_n']} → v{row['n']} 비교</a></p>"""
+        content += '<h2>반입 기준 파일</h2>'
+        for row in files:
+            content += f'<p><a href="/documents/{row["document_id"]}?version={row["id"]}">{h(row["path"])}/{h(row["filename"])} (버전 {row["n"]})</a></p>'
+        if user["admin"]:
+            if files:
+                from workbench import panel
+                content += panel(tid,csrf)
+                content += post("/archive/restore-task", csrf, "이 작업의 파일을 새 버전으로 복원", task=tid)
+            options = "".join(f'<option {"selected" if task["status"]==s else ""}>{s}</option>' for s in STATES)
+            choices = con.execute("""SELECT v.id,v.n,v.filename,f.path FROM versions v JOIN documents d ON d.id=v.document_id
+                JOIN folders f ON f.id=d.folder_id WHERE f.project_id=? AND d.id NOT IN (SELECT item FROM trash WHERE kind='doc')
+                ORDER BY v.id DESC""", (pid,))
+            sources = "".join(f'<option value="{v["id"]}">{h(v["path"])}/{h(v["filename"])} (버전 {v["n"]})</option>' for v in choices)
+            removals = "".join(f'<option value="{v["id"]}">{h(v["path"])}/{h(v["filename"])} (버전 {v["n"]})</option>' for v in files)
+            content += f"""<form class="stack" method="post" action="/archive/task">
+            {hidden("csrf",csrf)}{hidden("project",pid)}{hidden("task",tid)}
+            <label>작업명<input name="title" value="{h(title)}" required></label>
+            <label>진행 상태<select name="status">{options}</select></label>
+            <label>파일 추가<select name="version"><option value="">선택 안 함</option>{sources}</select></label>
+            <label>연결 해제<select name="unlink"><option value="">선택 안 함</option>{removals}</select></label>
+            <label>작업 순서<textarea name="instructions" rows="5">{h(task["instructions"])}</textarea></label>
+            <label>체크리스트<textarea name="checklist" rows="5">{h(task["checklist"])}</textarea></label>
+            <button class="primary">작업 저장</button></form>"""
+        else:
+            content += f'<p>{task["status"]}</p><pre>{h(task["instructions"])}</pre><pre>{h(task["checklist"])}</pre>'
+    elif path == "/archive/tasks":
+        title = "작업 관리"
+        content += '<h1>작업 관리</h1><a href="/archive/offline">오프라인 편집기 다운로드</a>'
+        if user["admin"] and projects:
+            choices = "".join(f'<option value="{p["id"]}">{h(p["name"])}</option>' for p in projects)
+            content += f"""<form class="links toolbar" action="/archive/task" method="post">{hidden("csrf",csrf)}
+            <select name="project" aria-label="프로젝트">{choices}</select><input name="title" required placeholder="새 작업명">
+            <button class="primary">작업 만들기</button></form>"""
+        for project in projects:
+            rows = con.execute("SELECT * FROM tasks WHERE project_id=? ORDER BY updated DESC,id DESC", (project["id"],))
+            for row in rows:
+                content += f'<p class="toolbar">{h(project["name"])} / <a href="?task={row["id"]}">{h(row["title"])}</a> {row["status"]}</p>'
+    else:
+        raise ValueError("페이지를 확인하세요.")
+    return response(layout(title,content+"</article>",user,csrf))
