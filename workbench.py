@@ -206,7 +206,7 @@ def panel(tid,csrf):
     <button>변경 미리보기</button></form></details>"""
 
 
-def review(con, fields, files, user, csrf):
+def review(con, fields, files, user, csrf, folders):
     from app import find, go, number, response, signed
     tid = number(fields.get("task"))
     commit = "signature" in fields
@@ -240,7 +240,7 @@ def review(con, fields, files, user, csrf):
     <h1>변경 검토 · {len(results)}개 파일</h1><form method="post" action="/archive/review" class="stack">
     {inputs}<button type="button" id="toggle-picks" hidden>전체 선택</button>{''.join(blocks)}
     <label>작업 메모<input name="done" maxlength="500"></label><button class="primary">선택한 파일로 후속 작업 만들기</button></form></article>"""
-    return response(layout("변경 검토",body,user,csrf))
+    return response(layout("변경 검토",body,user,csrf,folders=folders))
 
 
 def store_changes(con, task, results, fields, user):

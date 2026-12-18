@@ -70,7 +70,7 @@ def file_data(con, vid):
     return text(row[0]) if row else ""
 
 
-def editor(con, user, csrf, params):
+def editor(con, user, csrf, params, folders):
     from app import document, version, document_allowed, number
     ver = version(con, number(params.get("version")))
     doc = document(con, ver["document_id"])
@@ -103,7 +103,9 @@ def editor(con, user, csrf, params):
         from app import VIEWER_ORIGIN
         preview = f'<details id="live"><summary>HTML 실시간 미리보기</summary><iframe class="preview" sandbox="allow-scripts" title="편집 미리보기" src="{h(VIEWER_ORIGIN)}/draft"></iframe></details>'
     return layout("소스 편집", f"""<article class="document">
-    <a href="/documents/{doc["id"]}?version={vid}">문서로 돌아가기</a><h1>{h(ver["entry"])}</h1>
+    <div class="edit-head"><a href="/documents/{doc["id"]}?version={vid}">← 문서</a><strong>{h(ver["entry"])}</strong>
+    {'<button class="primary" form="edit-source">저장</button>' if user["admin"] else ''}</div>
+    <div id="edit-tabs" hidden></div><output id="edit-status" role="status"></output>
     <form class="links toolbar" method="get">{hidden("version",vid)}
     <label>비교 기준 <select name="base">{versions}</select></label><button>비교</button>
     <span>선택한 버전 {ver["n"]}</span></form>
@@ -113,7 +115,8 @@ def editor(con, user, csrf, params):
     <div class="split" id="fallback"><label>기준 파일<textarea readonly id="base">{h(before)}</textarea></label>
     <label>선택한 파일<textarea id="source" name="content" data-name="{h(ver["entry"])}"
     {"" if user["admin"] else "readonly"}>{h(after)}</textarea></label></div>
-    <div class="links">{controls}</div></form>{preview}{changes}<script defer src="/static/editor.js"></script></article>""", user, csrf)
+    <div class="links">{controls}</div></form>{preview}<div id="comparison">{changes or "저장된 두 버전이 같습니다."}</div>
+    <script defer src="/static/editor.js"></script></article>""", user, csrf, folders=folders, active=doc["folder_id"], doc=doc)
 
 
 def save(con, fields, user):
@@ -147,7 +150,62 @@ def save(con, fields, user):
     return f'/documents/{doc["id"]}'
 
 
-def import_files(con, folder, sources, user):
+def file_info(name, data, extras=()):
+    return {"name": name, "size": len(data), "hash": hashlib.sha256(data).hexdigest(),
+            "extras": {key: hashlib.sha256(raw).hexdigest() for key,raw in extras}}
+
+
+def check_upload(con, folder, item, doc_id=None):
+    if (not isinstance(item, dict) or not isinstance(item.get("name"), str)
+            or type(item.get("size")) is not int or not 0 <= item["size"] <= LIMIT
+            or not isinstance(item.get("hash"), str) or len(item["hash"]) != 64
+            or not isinstance(item.get("extras"), dict)):
+        raise ValueError("파일 정보를 확인하세요.")
+    path = PurePosixPath(safe_name(item["name"]))
+    target = "/".join(filter(None, [folder["path"], *path.parts[:-1]]))
+    rows = con.execute("""SELECT d.id doc,d.title,v.n,v.id,v.filename,length(v.original) size FROM folders f
+        JOIN documents d ON d.folder_id=f.id JOIN versions v ON v.id=(
+            SELECT id FROM versions WHERE document_id=d.id ORDER BY n DESC LIMIT 1)
+        WHERE f.project_id=? AND f.path=? AND f.id NOT IN (SELECT item FROM trash WHERE kind='folder')
+        AND d.id NOT IN (SELECT item FROM trash WHERE kind='doc')
+        AND (d.id=? OR v.filename=? OR length(v.original)=?)""",
+        (folder["project_id"], target, doc_id, path.name, item["size"])).fetchall()
+    matches = [r for r in rows if r["doc"] == doc_id] if doc_id else [r for r in rows if r["filename"] == path.name]
+    if doc_id and not matches:
+        raise ValueError("대상 문서를 열고 새 버전 올리기를 선택하세요.")
+
+    def identical(vid):
+        original, filename = con.execute("SELECT original,filename FROM versions WHERE id=?", (vid,)).fetchone()
+        if hashlib.sha256(original).hexdigest() != item["hash"]:
+            return False
+        # ZIP members are already covered by the original hash.
+        embedded = set()
+        if filename.lower().endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(original)) as z:
+                embedded = {safe_name(f.filename) for f in z.infolist() if not f.is_dir()}
+        extras = con.execute("SELECT name,data FROM assets WHERE version_id=? AND name LIKE 'attachments/%'", (vid,))
+        return item["extras"] == {name[12:]: hashlib.sha256(data).hexdigest() for name,data in extras if name not in embedded}
+
+    if len(matches) > 1:
+        for row in matches:
+            if row["size"] == item["size"] and identical(row["id"]):
+                return dict(same=True, head=row["id"], doc=row["doc"])
+        choices = [dict(doc=r["doc"], head=r["id"], title=r["title"], version=r["n"]) for r in matches]
+        return dict(same=False, head=None, doc=None, choices=choices)
+    match = matches[0] if matches else None
+    head = match["id"] if match else 0
+    same = bool(match and match["size"] == item["size"] and identical(head))
+    other = old = None
+    if match and not same:
+        prior = con.execute("SELECT id,n FROM versions WHERE document_id=? AND id<>? AND length(original)=? ORDER BY n DESC",
+                            (match["doc"],head,item["size"]))
+        old = next((r["n"] for r in prior if identical(r["id"])), None)
+    elif not match and len(path.parts) == 1:
+        other = next((r["filename"] for r in rows if identical(r["id"])), None)
+    return dict(head=head, doc=match["doc"] if match else None, same=same, other=other, old=old)
+
+
+def import_files(con, folder, sources, user, expected=None):
     count = 0
     if len(sources) > 500 or sum(len(data) for _, data in sources) > LIMIT:
         raise ValueError("폴더는 소스 500개, 24MB까지 등록할 수 있습니다.")
@@ -161,17 +219,20 @@ def import_files(con, folder, sources, user):
         if str(path).casefold() in imported:
             raise ValueError("업로드한 폴더에 같은 경로가 중복됩니다.")
         imported.add(str(path).casefold())
+        match = check_upload(con, folder, file_info(name, raw))
+        if match.get("choices"):
+            selected = expected.get(name) if isinstance(expected,dict) else None
+            match = next((r for r in match["choices"] if r["head"] == selected), None)
+            if not match:
+                raise ValueError("같은 이름의 문서 중 수정할 대상을 선택하세요.")
+        if expected is not None and (not isinstance(expected,dict) or expected.get(name) != match["head"] or match.get("same")):
+            raise ValueError("최신 버전이 바뀌었거나 같은 파일입니다. 다시 확인하세요.")
         target = "/".join(filter(None, [folder["path"], *path.parts[:-1]]))
         fid = ensure_folder(con, folder["project_id"], target) if target else folder["id"]
         parent = con.execute("SELECT * FROM folders WHERE id=?", (fid,)).fetchone()
         if con.execute("SELECT 1 FROM trash WHERE kind='folder' AND item=?", (fid,)).fetchone():
             raise ValueError("같은 경로의 폴더를 휴지통에서 먼저 복원하세요.")
-        existing = con.execute("""SELECT d.id FROM documents d JOIN versions v ON v.document_id=d.id
-            WHERE d.folder_id=? AND v.filename=? AND d.id NOT IN (SELECT item FROM trash WHERE kind='doc')
-            AND v.n=(SELECT max(n) FROM versions WHERE document_id=d.id)""", (fid, path.name)).fetchall()
-        if len(existing) > 1:
-            raise ValueError("같은 폴더에 이름이 같은 문서가 여러 개 있습니다.")
-        _, vid = upload(con, parent, path.name, raw, [], {}, user["name"], existing[0][0] if existing else None)
+        _, vid = upload(con, parent, path.name, raw, [], {}, user["name"], match["doc"])
         if not count:
             tid = con.execute("INSERT INTO tasks(project_id,title,status,instructions,checklist) VALUES(?,?,?,'','')",
                               (folder["project_id"], f"폴더 업로드 {path.parts[0]}", STATES[0])).lastrowid
@@ -200,7 +261,7 @@ def change(con, path, fields, files, user, folders):
         folder = next((f for f in folders if f["id"] == number(fields.get("folder"))), None)
         if not folder:
             raise ValueError("대상 폴더를 확인하세요.")
-        return import_files(con, folder, files.get("sources", []), user)
+        return import_files(con, folder, files.get("sources", []), user, json.loads(fields["expected"]) if "expected" in fields else None)
     if path == "/archive/tags":
         doc = document(con, number(fields.get("document")))
         con.execute("INSERT OR REPLACE INTO labels VALUES(?,?)", (doc["id"],fields.get("tags","").strip()[:300]))
@@ -421,7 +482,7 @@ def screen(con, path, params, user, csrf, projects, folders):
         from app import attachment
         return attachment(Path(__file__).with_name("offline.html").read_bytes(), "viewer.html")
     if path == "/archive/editor":
-        return response(editor(con,user,csrf,params))
+        return response(editor(con,user,csrf,params,folders))
     content = '<article class="document"><a href="/">문서함으로</a>'
     if path == "/archive/trash" and user["admin"]:
         title = "휴지통"
@@ -501,4 +562,4 @@ def screen(con, path, params, user, csrf, projects, folders):
                 content += f'<p class="toolbar">{h(project["name"])} / <a href="?task={row["id"]}">{h(row["title"])}</a> {row["status"]}</p>'
     else:
         raise ValueError("페이지를 확인하세요.")
-    return response(layout(title,content+"</article>",user,csrf))
+    return response(layout(title,content+"</article>",user,csrf,folders=folders))

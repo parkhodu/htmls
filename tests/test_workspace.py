@@ -379,6 +379,75 @@ class WorkspaceTests(unittest.TestCase):
         self.archive_post("/archive/capture",version=1,photo=1,op="remove")
         self.assertEqual(call("/archive/photo?id=1",cookie=self.owner)[0],404)
 
+    def test_upload_check_and_concurrent_change(self):
+        from archive import file_info
+        self.assertEqual(self.browser_upload("A.java",b"class A {}")[0],303)
+        def check(item):
+            result = self.archive_post("/upload/check",folder=2,items=json.dumps([item]))
+            self.assertEqual(result[0],200)
+            return json.loads(result[2])[0]
+        same = file_info("A.java",b"class A {}")
+        self.assertTrue(check(same)["same"])
+        self.assertFalse(check(file_info("A.java",b"class A {}",[("log.txt",b"note")]))["same"])
+        self.assertEqual(check(file_info("B.java",b"class A {}"))["other"],"A.java")
+        self.assertEqual(self.browser_upload("A.java",b"class A {}",expected=1)[0],400)
+        changed = check(file_info("A.java",b"class A {int x;}"))
+        self.assertFalse(changed["same"])
+        self.assertEqual(self.browser_upload("A.java",b"class A {int x;}",expected=changed["head"])[0],303)
+        self.assertEqual(check(same)["old"],1)
+        self.assertEqual(self.browser_upload("A.java",b"stale",expected=changed["head"])[0],400)
+        with database() as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM versions").fetchone()[0],2)
+        reader,csrf = self.login("reader")
+        self.assertEqual(call("/folder-files?folder=2",cookie=reader)[0],404)
+        self.assertEqual(call("/upload/check","POST",urlencode(dict(csrf=csrf,folder=2,items=json.dumps([same]))).encode(),
+                              "application/x-www-form-urlencoded",reader)[0],403)
+        self.assertEqual(json.loads(call("/folder-files?folder=2",cookie=self.owner)[2])[0]["filename"],"A.java")
+
+    def test_zip_attachment_directory_is_part_of_original(self):
+        from archive import file_info
+        out = io.BytesIO()
+        with zipfile.ZipFile(out,"w") as z:
+            z.writestr("index.html", b"hello")
+            z.writestr("attachments/readme.txt", b"internal")
+        self.assertEqual(self.browser_upload("demo.zip",out.getvalue())[0],303)
+        for extras in ([], [("note.txt",b"external")]):
+            info = file_info("demo.zip",out.getvalue(),extras)
+            status,_,raw = self.archive_post("/upload/check",folder=2,items=json.dumps([info]))
+            self.assertEqual(status,200)
+            self.assertEqual(json.loads(raw)[0]["same"],not extras)
+
+    def test_same_name_documents_require_explicit_choice(self):
+        from archive import file_info
+        self.browser_upload("demo.html",b"one")
+        self.assertEqual(self.browser_upload("demo.html",b"two",separate=1,expected=1)[0],303)
+        def check(data):
+            info = file_info("demo.html",data)
+            status,_,raw = self.archive_post("/upload/check",folder=2,items=json.dumps([info]))
+            self.assertEqual(status,200)
+            return json.loads(raw)[0]
+        self.assertTrue(check(b"one")["same"])
+        self.assertTrue(check(b"two")["same"])
+        options = check(b"three")["choices"]
+        self.assertEqual({r["doc"] for r in options},{1,2})
+        self.assertEqual(self.browser_upload("demo.html",b"three",expected=0)[0],400)
+        self.assertEqual(self.browser_upload("demo.html",b"three",document=2,expected=2)[0],303)
+        self.assertEqual(check(b"three")["doc"],2)
+
+    def test_batch_review_keeps_only_chosen_changes(self):
+        from archive import import_files
+        with database() as con:
+            folder = con.execute("SELECT * FROM folders WHERE id=2").fetchone()
+            owner = {"name":"owner"}
+            import_files(con,folder,[("Demo/A.java",b"a"),("Demo/B.java",b"b")],owner)
+            with self.assertRaises(ValueError):
+                import_files(con,folder,[("Demo/B.java",b"b")],owner,{"Demo/B.java":2})
+            with self.assertRaises(ValueError):
+                import_files(con,folder,[("Demo/B.java",b"new")],owner,{"Demo/B.java":0})
+            import_files(con,folder,[("Demo/B.java",b"new")],owner,{"Demo/B.java":2})
+            self.assertEqual([row[0] for row in con.execute("SELECT version FROM task_versions WHERE task=2")],[3])
+            self.assertEqual(con.execute("SELECT count(*) FROM tasks").fetchone()[0],2)
+
     def test_folder_source_task_and_export(self):
         data, kind = upload_body("Demo/src/Main.java", b"class Main {}", self.csrf, 2)
         data = data.replace(b'name="file"',b'name="sources"')

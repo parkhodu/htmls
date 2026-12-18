@@ -6,22 +6,44 @@ def h(value):
     return escape(str(value if value is not None else ""), quote=True)
 
 
-def layout(title, content, user=None, csrf="", query=""):
+def layout(title, content, user=None, csrf="", query="", *, folders=(), active=None, doc=None, reader=False):
     header = '<a class="brand" href="/"><span class="mark" aria-hidden="true"></span>DevArchive</a>'
+    sidebar = dialogs = ""
     if user:
-        header += f"""
-        <form class="search" action="/" method="get" role="search">
-          <label class="sr-only" for="search">문서 통합검색</label>
-          <input id="search" name="q" value="{h(query)}" placeholder="제목, 본문, DIFF 검색" required>
-          <button>검색</button>
-        </form>
-        <form class="logout" action="/logout" method="post">{hidden("csrf", csrf)}<button>로그아웃</button></form>"""
+        nav = '<a href="/">전체 문서</a><a href="/?recent=1">최근 열람</a><a href="/?favorites=1">즐겨찾기</a><a href="/archive/tasks">작업 관리</a>'
+        admin = ""
+        add = ""
+        if user["admin"]:
+            admin = '<a href="/archive/trash">휴지통</a><a href="/settings">프로젝트 관리</a>'
+            if folders:
+                add = '<button class="primary add" data-dialog="uploads" aria-label="업로드">＋<span> 업로드</span></button>'
+                dialogs = uploader(csrf, folders, active, doc)
+            else:
+                add = '<a href="/settings">프로젝트 만들기</a>'
+        sidebar = f"""<aside id="drawer" aria-label="문서 탐색" data-user="{user['id']}">
+          <button class="icon close-menu" aria-label="메뉴 닫기">×</button>
+          <nav aria-label="문서함">{nav}<h2>프로젝트</h2>{tree(folders, active)}
+          <div class="admin-links">{admin}</div></nav>
+          <form class="logout" action="/logout" method="post">{hidden("csrf",csrf)}<button>로그아웃</button></form>
+          </aside><div id="shade" hidden></div>"""
+        dialogs += f"""<dialog id="search" aria-label="문서 통합검색">
+          <form class="search" action="/" role="search">
+          <input type="search" name="q" value="{h(query)}" placeholder="제목, 본문, DIFF 검색" aria-label="통합검색" required>
+          <button>검색</button><button type="button" data-close aria-label="닫기">×</button></form></dialog>"""
+        actions = ""
+        if reader:
+            header = f'<strong class="filename" title="{h(title)}">{h(title)}</strong>'
+            actions = """<button class="icon" id="expand" aria-label="전체화면" title="전체화면">⛶</button>
+              <button class="icon" data-dialog="tools" aria-label="문서 관리" title="문서 관리">⋮</button>"""
+        header = f"""<button class="icon" id="menu" aria-controls="drawer" aria-label="메뉴">☰</button>
+          {header}<button class="icon" data-dialog="search" aria-label="통합검색" title="통합검색">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg></button>{add}{actions}"""
     return f"""<!doctype html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{h(title)} | DevArchive</title><link rel="stylesheet" href="/static/app.css">
 <link rel="stylesheet" href="/static/archive.css"><script src="/static/app.js" defer></script></head>
-<body><header class="top"><div class="bar">{header}</div></header>
-<main>{content}</main></body></html>"""
+<body class="{"shell" if user else ""}"><header class="top"><div class="bar">{header}</div></header>
+{sidebar}<main>{content}</main>{dialogs}</body></html>"""
 
 
 def hidden(name, value):
@@ -43,24 +65,26 @@ def note_fields():
     <label>다음 할 일 <textarea name="next" rows="2"></textarea></label>"""
 
 
-def uploader(csrf, folders, active=None, doc=None, expanded=False):
-    if not folders:
-        return ""
+def uploader(csrf, folders, active, doc):
     options = "".join(f'<option value="{f["id"]}" {"selected" if active == f["id"] else ""}>'
                       f'{h(f["project"])} / {h(f["path"] or "최상위")}</option>' for f in folders)
-    destination = (hidden("folder", active) + hidden("document", doc) if doc else
-                   f'<label>저장 위치 <select name="folder" required>{options}</select></label>')
-    name = "새 버전 올리기" if doc else "업로드"
-    title = "" if doc else '<label>제목 <input name="title" maxlength="160" placeholder="HTML 제목 자동 사용"></label>'
-    return f"""<details class="disclosure upload" {"open" if expanded else ""}>
-    <summary class="primary">{name}</summary>
-    <form class="stack drop" method="post" action="/upload" enctype="multipart/form-data">
-      {hidden("csrf", csrf)}{destination}
-      <label>HTML, 소스 파일 또는 ZIP <input name="file" type="file"  required></label>
-      <label>원본 첨부 <input name="attachments" type="file" multiple accept=".md,.diff,.patch,.txt,.log,.csv"></label>
-      {title}<details><summary>작업 기록 추가</summary><div class="stack">{note_fields()}</div></details>
-      <button class="primary">{name}</button>
-    </form></details>"""
+    version = f'<option value="version">새 버전 · {h(doc["title"])}</option>' if doc else ""
+    return f"""<dialog id="uploads" aria-labelledby="upload-title">
+    <div class="section-head"><h2 id="upload-title">업로드</h2><button data-close aria-label="닫기">×</button></div>
+    <form class="stack" id="upload" action="/upload" method="post" enctype="multipart/form-data" data-doc="{doc['id'] if doc else ''}">
+      {hidden("csrf",csrf)}
+      <label>등록 방식<select id="mode"><option value="file">파일 올리기 · HTML, 소스, ZIP</option>
+      <option value="folder">폴더 올리기 · 경로 유지</option>{version}</select></label>
+      <label>저장 위치<select name="folder" required>{options}</select></label>
+      <label id="single">파일 선택<input name="file" type="file" required></label>
+      <label hidden id="multiple">폴더 선택<input name="sources" type="file" webkitdirectory multiple disabled></label>
+      <details id="extras"><summary>제목 · 첨부 · 작업 기록</summary><div class="stack">
+      <label>제목<input name="title" maxlength="160" placeholder="자동 지정"></label>
+      <label>원본 첨부<input name="attachments" type="file" multiple accept=".md,.diff,.patch,.txt,.log,.csv"></label>
+      {note_fields()}</div></details>
+      <output aria-live="polite"></output><div id="review" hidden></div>
+      <button class="primary" disabled>파일 확인</button>
+    </form></dialog>"""
 
 
 def record(note):
@@ -80,14 +104,27 @@ def folder_url(project_id, folder_id):
     return f"/?project={project_id}&amp;folder={folder_id}"
 
 
-def folder_tree(children, project_id, parent="", active=None):
-    entries = []
-    for folder in children.get(parent, []):
-        path = folder["path"]
-        current = " aria-current=\"page\"" if folder["id"] == active else ""
-        entries.append(f'<li><a class="folder" href="{folder_url(project_id, folder["id"])}"{current}>'
-                       f'{h(path.rsplit("/", 1)[-1])}</a>{folder_tree(children, project_id, path, active)}</li>')
-    return '<ul class="folder-tree">' + "".join(entries) + "</ul>" if entries else ""
+def tree(folders, active):
+    projects, groups = {}, {}
+    paths = {(f["project_id"], f["path"]) for f in folders}
+    for f in folders:
+        pid, path = f["project_id"], f["path"]
+        projects[pid] = f["project"]
+        parent = path.rpartition("/")[0]
+        groups.setdefault((pid, parent if path and (pid,parent) in paths else None), []).append(f)
+
+    def branch(pid, name, folder=None):
+        fid = folder["id"] if folder else ""
+        path = folder["path"] if folder else None
+        url = folder_url(pid,fid) if path else f"/?project={pid}"
+        children = "".join(branch(pid, row["path"].split("/")[-1], row) for row in groups.get((pid,path),[]))
+        selected = 'aria-current="page"' if active == fid else ""
+        return f"""<details class="branch" data-folder="{fid}" data-key="{fid or 'p'+str(pid)}">
+          <summary><a {selected} href="{url}">{h(name)}</a></summary>
+          <div class="folder-tree">{children}<div class="files"></div></div></details>"""
+
+    roots = {f["project_id"]:f for f in folders if not f["path"]}
+    return "".join(branch(pid, name, roots.get(pid)) for pid,name in projects.items())
 
 
 def breadcrumbs(project_id, project, path, folders):
@@ -110,12 +147,8 @@ def folder_form(csrf, project_id, parent=None):
     <button class="primary">{summary}</button></form></details>"""
 
 
-def home(user, csrf, projects, folders, project, folder, notes, docs, query="", expanded=False, last_folder=None,
+def home(user, csrf, folders, project, folder, notes, docs, query="", last_folder=None,
          related_versions=(), view="", pending=""):
-    nav = '<a href="/" class="nav-all">전체 문서</a>'
-    nav += '<a href="/?recent=1">최근 열람</a><a href="/?favorites=1">즐겨찾기</a><a href="/archive/tasks">작업 관리</a>'
-    if user["admin"]:
-        nav += '<a href="/archive/trash">휴지통</a>'
     children = {}
     visible_paths = {f["path"] for f in folders if project and f["project_id"]==project["id"]}
     if project:
@@ -123,11 +156,6 @@ def home(user, csrf, projects, folders, project, folder, notes, docs, query="", 
             if entry["project_id"] == project["id"] and entry["path"]:
                 parent_path = entry["path"].rpartition("/")[0]
                 children.setdefault(parent_path if parent_path in visible_paths else "", []).append(entry)
-    for item in projects:
-        selected = project and project["id"] == item["id"]
-        nav += f'<a href="/?project={item["id"]}" {"aria-current=page" if selected and not folder else ""}>{h(item["name"])}</a>'
-        if selected:
-            nav += folder_tree(children, item["id"], active=folder["id"] if folder else None)
     heading = "검색 결과" if query else folder["path"].rsplit("/", 1)[-1] if folder and folder["path"] else project["name"] if project else "전체 문서"
     active = folder["id"] if folder else next((r["id"] for r in folders if project and r["project_id"] == project["id"]), last_folder)
     heading = view or heading
@@ -135,15 +163,10 @@ def home(user, csrf, projects, folders, project, folder, notes, docs, query="", 
     panel = ""
     subfolders = ""
     crumbs = ""
-    controls = uploader(csrf, folders, active, expanded=expanded) if user["admin"] else ""
+    controls = ""
     if project and not query:
         if user["admin"]:
-            controls = folder_form(csrf, project["id"], folder) + controls
-            controls += f"""<details><summary>폴더 업로드</summary>
-            <form class="stack" id="folder-upload" action="/archive/import" method="post" enctype="multipart/form-data">
-            {hidden("csrf", csrf)}{hidden("folder", active)}<input name="sources" type="file" webkitdirectory multiple required>
-            <output aria-live="polite"></output>
-            <button>폴더 등록</button></form></details>"""
+            controls = folder_form(csrf, project["id"], folder)
             if folder and folder["path"]:
                 controls += f'<form action="/archive/trash" method="post">{hidden("csrf", csrf)}{hidden("kind","folder")}{hidden("item",active)}<button>폴더 휴지통으로</button></form>'
         path = folder["path"] if folder else ""
@@ -176,13 +199,12 @@ def home(user, csrf, projects, folders, project, folder, notes, docs, query="", 
     table = (f'<div class="table-scroll"><table><thead><tr><th scope="col">문서</th><th scope="col">위치</th>'
              f'<th scope="col">버전</th><th scope="col">등록 시각</th></tr></thead><tbody>{rows}</tbody></table></div>'
              if rows else '<p class="empty">검색 결과가 없습니다.</p>' if query
-             else '<p class="empty">아직 문서가 없습니다. HTML, 소스 파일 또는 ZIP을 올려 시작하세요.</p>')
-    settings = '<a href="/settings">프로젝트 관리</a>' if user["admin"] else ""
-    return layout(heading, f"""<div class="workspace">
-      <aside><details class="adaptive" open><summary>프로젝트 및 메뉴</summary><nav aria-label="프로젝트"><h2>프로젝트</h2>{nav}{settings}</nav></details></aside>
-      <div class="work">{crumbs}<div class="section-head">{title}
+             else '<p class="empty">아직 문서가 없습니다. ＋ 업로드에서 파일이나 폴더를 선택하세요.</p>' if user["admin"] and folders
+             else '<p class="empty">표시할 문서가 없습니다.</p>')
+    return layout(heading, f"""<div class="work">{crumbs}<div class="section-head">{title}
       <div class="page-actions">{controls}</div></div>{subfolders}{panel}{pending}
-      <section>{'<h2>문서 목록</h2>' if panel or subfolders else ""}{table}</section></div></div>""", user, csrf, query)
+      <section>{'<h2>문서 목록</h2>' if panel or subfolders else ""}{table}</section></div>""",
+      user, csrf, query, folders=folders, active=active)
 
 
 def document(user, csrf, doc, version, versions, files, preview, viewer_origin, folders, notes, actions):
@@ -198,25 +220,28 @@ def document(user, csrf, doc, version, versions, files, preview, viewer_origin, 
       <button>저장</button></form></details>""" if user["admin"] else ""
     work_log = '<section class="resume"><h2>이 버전의 작업 기록</h2>' + "".join(map(record, notes)) + "</section>" if notes else ""
     actions, source = actions
-    return layout(doc["title"], f"""<article class="document">
+    return layout(doc["title"], f"""<article class="document reading-page">
+      <dialog id="tools" aria-label="문서 관리">
+      <div class="section-head"><h2>문서 관리</h2><button data-close aria-label="닫기">×</button></div>
       {breadcrumbs(doc["project_id"], doc["project"], doc["path"], folders)}
-      <div class="section-head"><h1>{h(doc["title"])}</h1></div>
-      <details class="adaptive tools" open><summary>버전 {version["n"]} · 문서 관리 및 작업 기록</summary>
-      {uploader(csrf, folders, doc["folder_id"], doc["id"]) if user["admin"] else ""}
+      <h1>{h(doc["title"])}</h1>
+      {'<button data-version>새 버전 올리기</button>' if user["admin"] else ''}
       <div class="links toolbar"><span>버전 {version["n"]}</span>
       <a href="/versions/{version["id"]}/source">HTML 소스 보기</a>
       <a class="original" href="/versions/{version["id"]}/original" download>원본 다운로드 <span>{h(version["filename"])}</span></a>
       <details><summary>버전 이력</summary><ul>{history}</ul></details>
       <details><summary>파일 목록</summary><ul>{assets}</ul></details>{edit}</div>
-      {actions}{work_log}</details>{source}
-      <div class="rendered" {"" if version["entry"].lower().endswith((".html", ".htm")) else "hidden"}>
-      <div class="reader-bar"><button type="button" id="expand" hidden>크게 보기</button>
-      <button type="button" id="fit" hidden>너비 맞춤</button>
-      <form class="find" role="search"><label class="sr-only" for="find">문서 안 찾기</label>
-      <input id="find" placeholder="문서 안 찾기" type="search" maxlength="120"><button>찾기</button><output aria-live="polite"></output></form></div>
-      <div class="viewport"><iframe class="preview" title="{h(doc["title"])} 미리보기" src="{h(preview)}"
-      data-origin="{h(viewer_origin)}" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe></div></div>
-      </article>""", user, csrf)
+      {actions}{work_log}</dialog>{source}
+      <div class="rendered" data-doc="{doc['id']}" {"hidden" if source else ""}>
+      <button id="palette" aria-label="보기 도구" aria-expanded="false">☰</button>
+      <div class="reader-bar" hidden>
+      <select id="display" aria-label="보기 방식"><option value="auto">자동</option><option value="pc">PC 화면</option></select>
+      <button id="minus" aria-label="축소">−</button><button id="zoom" title="원래 크기">100%</button><button id="plus" aria-label="확대">＋</button>
+      <button id="fit">너비 맞춤</button><button id="exit" hidden>종료</button>
+      <form class="find" role="search"><input id="find" aria-label="문서 안 찾기" placeholder="문서 안 찾기" type="search" maxlength="120"><button>찾기</button><output aria-live="polite"></output></form></div>
+      <div class="viewport"><div class="sheet"><iframe class="preview" title="{h(doc["title"])} 미리보기" src="{h(preview)}"
+      data-origin="{h(viewer_origin)}" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe></div></div></div>
+      </article>""", user, csrf, folders=folders, active=doc["folder_id"], doc=doc, reader=True)
 
 
 def settings(user, csrf, projects, readers, grants, tokens, folders, scoped):
@@ -260,4 +285,4 @@ def settings(user, csrf, projects, readers, grants, tokens, folders, scoped):
     return layout("프로젝트 관리", f"""<div class="settings"><a href="/">문서함으로</a><h1>프로젝트 관리</h1>
     <section><h2>프로젝트 만들기</h2><form class="stack" action="/project" method="post">
     {hidden("csrf", csrf)}<label>프로젝트 이름 <input name="name" maxlength="120" required></label>
-    <button class="primary">프로젝트 만들기</button></form></section>{folder}{access}</div>""", user, csrf)
+    <button class="primary">프로젝트 만들기</button></form></section>{folder}{access}</div>""", user, csrf, folders=folders)

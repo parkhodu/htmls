@@ -16,7 +16,78 @@ const baseline = document.querySelector("#base");
 const languages = {js:"javascript",jsx:"javascript",ts:"typescript",tsx:"typescript",htm:"html",py:"python",md:"markdown",yml:"yaml"};
 const suffix = source.dataset.name.split(".").pop().toLowerCase();
 const language = languages[suffix] || suffix;
-if (window.matchMedia("(min-width: 64rem) and (pointer: fine)").matches) {
+const editorForm = byId("edit-source");
+const tabs = byId("edit-tabs");
+const compareForm = document.querySelector(".edit-head ~ form.toolbar");
+const comparison = byId("comparison");
+const photoPanel = byId("photo-form")?.closest("details");
+const narrow = matchMedia("(max-width: 64rem), (pointer: coarse)");
+const panes = {편집:editorForm, 비교:comparison, 미리보기:live, OCR:photoPanel};
+let tab = "편집";
+function selectPane(name) {
+  tab = name;
+  tabs.hidden = !narrow.matches;
+  for (const [label,pane] of Object.entries(panes)) {
+    if (!pane) continue;
+    pane.hidden = narrow.matches && label !== name;
+    if (narrow.matches && !pane.hidden && pane.matches("details")) pane.open = true;
+  }
+  for (const button of tabs.children) button.setAttribute("aria-pressed",button.textContent === name);
+  compareForm.hidden = narrow.matches && name !== "비교";
+  if (narrow.matches) comparison.prepend(baseline.parentElement);
+  else byId("fallback").prepend(baseline.parentElement);
+}
+for (const [name,pane] of Object.entries(panes)) {
+  if (!pane) continue;
+  const button = document.createElement("button");
+  button.textContent = name;
+  button.onclick = () => selectPane(name);
+  tabs.append(button);
+}
+selectPane(new URLSearchParams(location.search).has("base") && narrow.matches ? "비교" : tab);
+narrow.addEventListener("change",() => selectPane(tab));
+const originalSource = source.value;
+let saved = false;
+window.addEventListener("beforeunload",event => {
+  if (!saved && source.value !== originalSource) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
+});
+const statusLine = byId("edit-status");
+compareForm.onsubmit = async event => {
+  event.preventDefault();
+  const params = new URLSearchParams(new FormData(compareForm));
+  try {
+    const res = await fetch("/archive/editor?" + params);
+    if (!res.ok || res.redirected) throw Error();
+    const page = new DOMParser().parseFromString(await res.text(),"text/html");
+    baseline.value = page.querySelector("#base").value;
+    comparison.replaceChildren(...page.querySelector("#comparison").childNodes);
+    selectPane("비교");
+    originalModel?.setValue(baseline.value);
+    history.replaceState(null,"","?" + params);
+  } catch { statusLine.value = "기준 버전을 불러올 수 없습니다."; }
+};
+editorForm.onsubmit = async event => {
+  event.preventDefault();
+  if (event.submitter?.name === "restore" && source.value !== originalSource && !confirm("편집 내용을 버리고 이 버전으로 복원할까요?")) return;
+  const data = new FormData(editorForm,event.submitter);
+  const article = editorForm.closest("article");
+  article.inert = true;
+  try {
+    const res = await fetch(editorForm.action,{method:"POST",body:data});
+    if (!res.ok || !res.redirected || !new URL(res.url).pathname.startsWith("/documents/")) throw Error(await errorText(res));
+    saved = true;
+    location.assign(res.url);
+  } catch (error) {
+    statusLine.value = error.message + " 편집 내용은 이 화면에 유지됩니다.";
+    statusLine.scrollIntoView({block:"center"});
+    article.inert = false;
+  }
+};
+let originalModel;
+if (!narrow.matches) {
   const loader = document.createElement("script");
   loader.src = "/static/vs/loader.js";
   loader.onload = () => {
@@ -30,7 +101,10 @@ if (window.matchMedia("(min-width: 64rem) and (pointer: fine)").matches) {
       });
       const model = monaco.editor.createModel(source.value, language);
       modifiedEditor = editor.getModifiedEditor();
-      editor.setModel({original:monaco.editor.createModel(baseline.value,language), modified:model});
+      originalModel = monaco.editor.createModel(baseline.value,language);
+      editor.setModel({original:originalModel, modified:model});
+      if (narrow.matches) editor.updateOptions({renderSideBySide:false});
+      narrow.addEventListener("change",() => editor.updateOptions({renderSideBySide:!narrow.matches}));
       model.onDidChangeContent(() => {
         source.value = model.getValue();
         source.dispatchEvent(new Event("input"));
@@ -92,6 +166,7 @@ if (photo) {
   });
   document.querySelector("#insert-text").onclick = () => {
     if (!transcript.value) return;
+    selectPane("편집");
     if (modifiedEditor) {
       modifiedEditor.executeEdits("ocr", [{range:modifiedEditor.getSelection(),text:transcript.value}]);
       modifiedEditor.focus();

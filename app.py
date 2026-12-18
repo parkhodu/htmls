@@ -329,6 +329,14 @@ def app_route(env, con):
     visible = {f["project_id"] for f in folders}
     library = list(projects) + [dict(id=pid, name=next(f["project"] for f in folders if f["project_id"] == pid))
                                 for pid in sorted(visible - full)]
+    if method == "GET" and path == "/folder-files":
+        fid = number(params.get("folder"))
+        if not any(f["id"] == fid for f in folders):
+            raise WebError(404, "폴더를 찾을 수 없습니다.")
+        rows = con.execute("""SELECT d.id,d.title,v.filename FROM documents d JOIN versions v ON v.id=(
+            SELECT id FROM versions WHERE document_id=d.id ORDER BY n DESC LIMIT 1)
+            WHERE d.folder_id=? AND d.id NOT IN (SELECT item FROM trash WHERE kind='doc') ORDER BY v.filename""", (fid,))
+        return as_json([dict(row) for row in rows])
     if method == "POST":
         values, files = form(env)
         if not hmac.compare_digest(values.get("csrf", "").encode(), csrf.encode()):
@@ -343,12 +351,23 @@ def app_route(env, con):
             return go(f"/documents/{doc['id']}")
         if not user["admin"]:
             raise WebError(403, "읽기 전용 계정입니다.")
+        if path == "/upload/check":
+            folder = next((f for f in folders if f["id"] == number(values.get("folder"))), None)
+            if not folder:
+                raise ValueError("대상 폴더를 확인하세요.")
+            items = json.loads(values.get("items", "[]"))
+            if not isinstance(items, list) or not 1 <= len(items) <= 500:
+                raise ValueError("확인할 파일을 선택하세요.")
+            doc_id = number(values["document"]) if values.get("document") else None
+            if doc_id and len(items) != 1:
+                raise ValueError("새 버전은 한 파일만 선택하세요.")
+            return as_json([archive.check_upload(con, folder, entry, doc_id) for entry in items])
         if path == "/archive/capture":
             from workbench import capture
             return capture(con,values,files)
         if path == "/archive/review":
             from workbench import review
-            return review(con,values,files,user,csrf)
+            return review(con,values,files,user,csrf,folders)
         if path.startswith("/archive/"):
             return go(archive.change(con, path, values, files, user, folders))
         if path in {"/project", "/folder"}:
@@ -385,7 +404,7 @@ def app_route(env, con):
             find(con,"SELECT id FROM projects WHERE id=?", (pid,))
             token = secrets.token_urlsafe(36)
             con.execute("INSERT INTO tokens VALUES(?,?,?)", (digest(token),name,pid))
-            return response(pages.layout("토큰 발급", f'<article class="document"><h1>토큰 발급</h1><p>이 화면에서 한 번만 표시됩니다. 에이전트의 DOCS_AGENT_TOKEN에 저장하세요.</p><pre class="source">{token}</pre><a href="/settings">관리로 돌아가기</a></article>', user, csrf))
+            return response(pages.layout("토큰 발급", f'<article class="document"><h1>토큰 발급</h1><p>이 화면에서 한 번만 표시됩니다. 에이전트의 DOCS_AGENT_TOKEN에 저장하세요.</p><pre class="source">{token}</pre><a href="/settings">관리로 돌아가기</a></article>', user, csrf, folders=folders))
         if path == "/settings/users":
             name = values.get("name", "").strip()
             password = values.get("password", "")
@@ -438,6 +457,14 @@ def app_route(env, con):
                 raise ValueError("HTML 또는 ZIP 파일 하나를 선택하세요.")
             existing = number(values["document"]) if values.get("document") else None
             con.execute("BEGIN IMMEDIATE")
+            name, data = files["file"][0]
+            extras = files.get("attachments", [])
+            if "expected" in values:
+                match = archive.check_upload(con, folder, archive.file_info(name, data, extras), existing)
+                if match["head"] != number(values["expected"]) or match["same"]:
+                    raise ValueError("최신 버전이 바뀌었거나 같은 파일입니다. 다시 확인하세요.")
+                if not values.get("separate"):
+                    existing = match["doc"]
             doc_id, _ = upload(con, folder, *files["file"][0], files.get("attachments", []), values, user["name"], existing)
             return go(f"/documents/{doc_id}", [("Set-Cookie", f"last_folder={folder['id']}; Path=/; SameSite=Strict")])
         if matched := re.fullmatch(r"/documents/(\d+)/edit", path):
@@ -496,7 +523,7 @@ def app_route(env, con):
             related_versions = con.execute("""SELECT v.id,v.n,d.title FROM versions v
                 JOIN documents d ON d.id=v.document_id JOIN folders f ON f.id=d.folder_id
                 WHERE f.project_id=? AND d.id NOT IN (SELECT item FROM trash WHERE kind='doc') ORDER BY v.id DESC LIMIT 100""", (project["id"],)).fetchall()
-        return response(pages.home(user, csrf, library, folders, project, folder, notes, docs, keyword,
+        return response(pages.home(user, csrf, folders, project, folder, notes, docs, keyword,
                                    last_folder=active, related_versions=related_versions,
                                    view="즐겨찾기" if params.get("favorites") else "최근 열람" if params.get("recent") else "",
                                    pending=archive.pending_tasks(con,user) if not project and not params else ""))
@@ -546,6 +573,14 @@ window.addEventListener("message", (event) => {
     return;
   }
   if (event.data?.command === "measure") {
+    for (const root of [document.documentElement, document.body]) {
+      if (!root) continue;
+      for (const axis of ["X", "Y"]) {
+        const clipped = axis === "Y" ? root.scrollHeight > window.innerHeight : root.scrollWidth > window.innerWidth;
+        if (clipped && ["hidden","clip"].includes(getComputedStyle(root)["overflow"+axis]))
+          root.style.setProperty("overflow-"+axis.toLowerCase(), "auto", "important");
+      }
+    }
     const width = Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth || 0);
     window.parent.postMessage({command: "width", width}, APP_ORIGIN);
     return;
