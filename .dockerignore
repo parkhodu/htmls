@@ -1,0 +1,11 @@
+.git
+.hallmark
+.github
+__pycache__
+data
+backups
+.env*
+.deploy*
+.playwright-mcp
+dist
+tests

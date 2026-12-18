@@ -1,0 +1,25 @@
+services:
+  docs:
+    image: ${DOCS_IMAGE:?Set DOCS_IMAGE}
+    restart: unless-stopped
+    init: true
+    environment:
+      DOCS_ORIGIN: ${DOCS_ORIGIN:?Set the HTTPS app origin}
+      DOCS_VIEWER_ORIGIN: ${DOCS_VIEWER_ORIGIN:?Set the HTTPS viewer origin}
+      DOCS_PUBLIC_HTTPS: ${DOCS_PUBLIC_HTTPS:-0}
+    ports:
+      - "127.0.0.1:${DOCS_LOCAL_PORT:-8080}:8080"
+      - "127.0.0.1:${DOCS_VIEWER_LOCAL_PORT:-8081}:8081"
+    volumes:
+      - workspace:/data
+      - ./backups:/backups
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; [urlopen('http://127.0.0.1:' + port + '/health', timeout=3).read() for port in ('8080', '8081')]"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+volumes:
+  workspace:

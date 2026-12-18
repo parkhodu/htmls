@@ -1,0 +1,87 @@
+name: Verify and release
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Publish and deploy the current main revision to the NAS
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s tests -v
+      - run: node --check app.js
+  publish:
+    if: >-
+      github.event.repository.private &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.deploy))
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.image.outputs.name }}@${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: image
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: printf 'name=ghcr.io/%s\n' "${REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.image.outputs.name }}:${{ github.sha }}
+  deploy:
+    needs: publish
+    runs-on: [self-hosted, docs-deploy]
+    environment: production
+    concurrency:
+      group: synology-docs-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Deploy over the private network
+        shell: bash
+        env:
+          MSYS2_ARG_CONV_EXCL: '*'
+          IMAGE: ${{ needs.publish.outputs.image }}
+          NAS_SSH_TARGET: ${{ vars.NAS_SSH_TARGET }}
+          NAS_SSH_PORT: ${{ vars.NAS_SSH_PORT }}
+          NAS_DEPLOY_PATH: ${{ vars.NAS_DEPLOY_PATH }}
+        run: |
+          [[ "$NAS_SSH_TARGET" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*@[a-zA-Z0-9_.-]+$ ]]
+          port="${NAS_SSH_PORT:-22}"
+          [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 ))
+          [[ "$NAS_DEPLOY_PATH" =~ ^/[a-zA-Z0-9_./-]+$ ]]
+          [[ "$IMAGE" =~ ^ghcr\.io/[a-z0-9_./-]+@sha256:[0-9a-f]{64}$ ]]
+          ssh -p "$port" -o BatchMode=yes -o StrictHostKeyChecking=yes "$NAS_SSH_TARGET" "mkdir -p '$NAS_DEPLOY_PATH'"
+          scp -P "$port" -o BatchMode=yes -o StrictHostKeyChecking=yes compose.yaml deploy.sh "$NAS_SSH_TARGET:$NAS_DEPLOY_PATH/"
+          ssh -p "$port" -o BatchMode=yes -o StrictHostKeyChecking=yes "$NAS_SSH_TARGET" "cd '$NAS_DEPLOY_PATH' && sh deploy.sh '$IMAGE'"
