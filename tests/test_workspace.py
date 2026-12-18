@@ -276,6 +276,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_workspace_tasks(self):
         self.task_pair()
+        self.assertNotIn(b"/archive/offline",call("/archive/tasks",cookie=self.owner)[2])
         url = "/archive/tasks?review=1"
         self.assertNotIn("Two files",call(url,cookie=self.owner)[2].decode())
         self.archive_post("/archive/task",project=1,title="Waiting",status="검증 대기")
@@ -322,6 +323,7 @@ class WorkspaceTests(unittest.TestCase):
         path = "/archive/tasks?task=1&export=changes&revision=" + revision
         self.assertEqual(call(path,cookie=self.login("reader")[0])[0],404)
         with zipfile.ZipFile(io.BytesIO(call(path,cookie=self.owner)[2])) as package:
+            self.assertNotIn("viewer.html",package.namelist())
             self.assertEqual([p for p in package.namelist() if p.startswith("source/")], ["source/01 작업 기록/App.java"])
             self.assertEqual(package.read("source/01 작업 기록/App.java"), b"latest")
             self.assertIn(b"-original", package.read("changes.diff"))
@@ -677,7 +679,7 @@ class WorkspaceTests(unittest.TestCase):
                                            instructions="Run locally",checklist="Verify")[0],303)
         package = call("/archive/tasks?task=1&export=1",cookie=self.owner)
         with zipfile.ZipFile(io.BytesIO(package[2])) as archive:
-            self.assertIn("viewer.html",archive.namelist())
+            self.assertNotIn("viewer.html",archive.namelist())
             self.assertIn("source/01 작업 기록/Demo/src/Main.java",archive.namelist())
             self.assertIn(b"+class Main",archive.read("changes.diff"))
             self.assertIn(b"Run locally",archive.read("guide.html"))

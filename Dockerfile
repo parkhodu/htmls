@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr t
 ENV OMP_THREAD_LIMIT=1
 WORKDIR /app
 COPY --from=editor /editor/node_modules/monaco-editor/min/vs ./vs
-COPY workbench.py archive.py archive.css editor.js offline.html ./
+COPY workbench.py archive.py archive.css editor.js ./
 COPY app.py storage.py pages.py manage.py app.css app.js base.css tokens.css ./
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 DOCS_BIND=0.0.0.0 DOCS_DATA=/data
 RUN mkdir /data && chown 10001:10001 /data

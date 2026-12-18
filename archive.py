@@ -4,7 +4,7 @@ import io
 import json
 import secrets
 import zipfile
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 
 from pages import h, hidden, index_status, layout
 from storage import LIMIT, SOURCE_TYPES, ensure_folder, safe_name, text, upload
@@ -491,7 +491,6 @@ def export(con, task, files, *, delta=False):
             archive.writestr("resume.txt", f"{latest['created']} UTC · {latest['status']}\n작업 내용\n{latest['done']}\n\n다음 할 일\n{latest['next']}\n")
         archive.writestr("manifest.json", json.dumps({"task":task["id"],"files":manifest}, ensure_ascii=False,indent=2))
         archive.writestr("changes.diff", "\n".join(changes) + "\n")
-        archive.write(Path(__file__).with_name("offline.html"), "viewer.html")
         for target, key in (("guide","instructions"), ("checklist","checklist")):
             archive.writestr(target+".html", f'<!doctype html><meta charset="utf-8"><h1>{h(task["title"])}</h1><pre>{h(task[key])}</pre>')
     suffix = "-changes" if delta else ""
@@ -500,9 +499,6 @@ def export(con, task, files, *, delta=False):
 
 def screen(con, path, params, user, csrf, projects, folders):
     from app import find, number, project_allowed, response
-    if path == "/archive/offline":
-        from app import attachment
-        return attachment(Path(__file__).with_name("offline.html").read_bytes(), "viewer.html")
     if path == "/archive/editor":
         return response(editor(con,user,csrf,params,folders))
     content = '<article class="document"><a href="/">문서함으로</a>'
@@ -611,7 +607,6 @@ def screen(con, path, params, user, csrf, projects, folders):
             <span>{h(row['name'])}</span><span>{row['total']}개 파일</span><span>{h(row['status'])}</span>
             <time datetime="{h(row['updated'])}Z" data-utc>{h(row['updated'])}</time></a>""" for row in jobs)
         content += entries + f'<p class="empty" {"hidden" if entries else ""}>표시할 작업이 없습니다.</p>'
-        content += '<a class="toolbar" href="/archive/offline">오프라인 편집기 다운로드</a>'
     else:
         raise ValueError("페이지를 확인하세요.")
     return response(layout(title,content+"</article>",user,csrf,folders=folders))
