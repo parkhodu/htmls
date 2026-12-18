@@ -6,38 +6,78 @@ def h(value):
     return escape(str(value if value is not None else ""), quote=True)
 
 
-def layout(title, content, user=None, csrf="", query="", *, folders=(), active=None, doc=None, reader=False):
-    header = '<a class="brand" href="/"><span class="mark" aria-hidden="true"></span>DevArchive</a>'
+ICONS = {
+    "menu": "M3 6h18M3 12h18M3 18h18",
+    "search": "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6",
+    "star": "m12 2 3 6.5 7 .9-5.2 5.1 1.4 7-6.2-3.4-6.2 3.4 1.4-7L2 9.4l7-.9z",
+    "list": "M9 5h12M9 12h12M9 19h12M3 5h1M3 12h1M3 19h1",
+    "split": "M3 4h18v16H3zM13 4v16",
+    "upload": "M12 16V3m-5 5 5-5 5 5M3 14v6h18v-6",
+    "file": "M5 3h9l5 5v13H5zM14 3v6h5M8 13h8M8 17h6",
+    "clock": "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l4 2",
+    "tasks": "M6 4H4v17h16V4h-3M8 2h8v5H8zM8 13l3 3 5-5",
+    "diff": "M4 3h16v18H4zM9 8h6M12 5v6M9 16h6",
+    "folder": "M2 5h7l2 2h11v13H2zM2 10h20",
+    "project": "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+    "trash": "M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7",
+    "settings": "M3 6h11m4 0h3M3 18h3m4 0h11M3 12h5m4 0h9M14 4h4v4h-4zM8 10h4v4H8zM6 16h4v4H6z",
+    "back": "M20 12H4m7-7-7 7 7 7",
+    "lines": "M3 4h18M3 9h18M3 14h18M3 19h18",
+    "full": "M9 4H4v5m11-5h5v5M4 15v5h5m6 0h5v-5",
+    "x": "m6 6 12 12M6 18 18 6",
+}
+
+
+def icon(name):
+    return f'<svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="{ICONS[name]}"/></svg>'
+
+
+def upload_button():
+    return f'<button class="primary add" data-dialog="uploads" aria-label="업로드">{icon("upload")}업로드</button>'
+
+
+def layout(title, content, user=None, csrf="", query="", *, folders=(), active=None, doc=None, reader=False, library=False, last_folder=None):
+    header = """<a class="brand" href="/"><svg width="24" height="24" viewBox="0 0 24 25" aria-hidden="true">
+      <path fill="#204fc7" d="M1 6 12 0 23 6 12 12Z"/><path fill="#477bea" d="M1 10 12 16 23 10V13.5L12 19.5 1 13.5Z"/>
+      <path fill="#86aafa" d="M1 16 12 22 23 16V19L12 25 1 19Z"/></svg>DevArchive</a>"""
     sidebar = dialogs = ""
     if user:
-        nav = '<a href="/">전체 문서</a><a href="/?recent=1">최근 열람</a><a href="/?favorites=1">즐겨찾기</a><a href="/archive/tasks">작업 관리</a>'
-        admin = ""
-        add = ""
+        def link(url, label, symbol):
+            return f'<a href="{url}">{icon(symbol)}{label}</a>'
+
+        nav = ('<h2>문서함</h2>' + link("/","전체 문서","file") + link("/?recent=1","최근 열람","clock")
+               + link("/?favorites=1","즐겨찾기","star") + '<h2>작업</h2>'
+               + link("/archive/tasks","작업 목록","tasks") + link("/archive/tasks?review=1","변경 검토","diff"))
+        admin = add = ""
         if user["admin"]:
-            admin = '<a href="/archive/trash">휴지통</a><a href="/settings">프로젝트 관리</a>'
+            admin = link("/archive/trash","휴지통","trash") + link("/settings","프로젝트 및 권한","settings")
             if folders:
-                add = '<button class="primary add" data-dialog="uploads" aria-label="업로드">＋<span> 업로드</span></button>'
-                dialogs = uploader(csrf, folders, active, doc)
+                if not library and not reader:
+                    add = upload_button()
+                dialogs = uploader(csrf, folders, active or last_folder, doc)
             else:
                 add = '<a href="/settings">프로젝트 만들기</a>'
         sidebar = f"""<aside id="drawer" aria-label="문서 탐색" data-user="{user['id']}">
           <button class="icon close-menu" aria-label="메뉴 닫기">×</button>
-          <nav aria-label="문서함">{nav}<h2>프로젝트</h2>{tree(folders, active)}
-          <div class="admin-links">{admin}</div></nav>
-          <form class="logout" action="/logout" method="post">{hidden("csrf",csrf)}<button>로그아웃</button></form>
+          <nav aria-label="문서함">{nav}<h2>프로젝트</h2>{tree(folders, active)}</nav>
+          <div class="admin-links">{admin}
+          <form class="logout" action="/logout" method="post">{hidden("csrf",csrf)}<button>로그아웃</button></form></div>
           </aside><div id="shade" hidden></div>"""
+        search = f'<input type="search" name="q" value="{h(query)}" placeholder="문서명, 프로젝트, 본문, DIFF 검색" aria-label="통합검색" required>'
         dialogs += f"""<dialog id="search" aria-label="문서 통합검색">
-          <form class="search" action="/" role="search">
-          <input type="search" name="q" value="{h(query)}" placeholder="제목, 본문, DIFF 검색" aria-label="통합검색" required>
+          <form class="search" action="/" role="search">{search}
           <button>검색</button><button type="button" data-close aria-label="닫기">×</button></form></dialog>"""
         actions = ""
         if reader:
-            header = f'<strong class="filename" title="{h(title)}">{h(title)}</strong>'
-            actions = """<button class="icon" id="expand" aria-label="전체화면" title="전체화면">⛶</button>
+            header = f"""<a id="back-list" href="/">{icon("back")}목록</a>
+              <strong class="filename" title="{h(title)}">{h(title)}</strong>"""
+            actions = f"""<button class="icon" id="expand" aria-label="전체화면" title="전체화면">{icon("full")}</button>
               <button class="icon" data-dialog="tools" aria-label="문서 관리" title="문서 관리">⋮</button>"""
-        header = f"""<button class="icon" id="menu" aria-controls="drawer" aria-label="메뉴">☰</button>
-          {header}<button class="icon" data-dialog="search" aria-label="통합검색" title="통합검색">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg></button>{add}{actions}"""
+        else:
+            header += f'<form class="quick-search" action="/" role="search">{icon("search")}{search}<kbd>/</kbd></form>'
+        header = f"""<button class="icon" id="menu" aria-controls="drawer" aria-label="메뉴">{icon("menu")}</button>
+          {header}<button class="icon search-toggle" data-dialog="search" aria-label="통합검색" title="통합검색">{icon("search")}</button>
+          {add}{actions}"""
     return f"""<!doctype html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{h(title)} | DevArchive</title><link rel="stylesheet" href="/static/app.css">
@@ -120,7 +160,7 @@ def tree(folders, active):
         children = "".join(branch(pid, row["path"].split("/")[-1], row) for row in groups.get((pid,path),[]))
         selected = 'aria-current="page"' if active == fid else ""
         return f"""<details class="branch" data-folder="{fid}" data-key="{fid or 'p'+str(pid)}">
-          <summary><a {selected} href="{url}">{h(name)}</a></summary>
+          <summary>{icon("folder" if path else "project")}<a {selected} href="{url}">{h(name)}</a></summary>
           <div class="folder-tree">{children}<div class="files"></div></div></details>"""
 
     roots = {f["project_id"]:f for f in folders if not f["path"]}
@@ -165,9 +205,9 @@ def home(user, csrf, folders, project, folder, notes, docs, query="", last_folde
                 parent_path = entry["path"].rpartition("/")[0]
                 children.setdefault(parent_path if parent_path in visible_paths else "", []).append(entry)
     heading = "검색 결과" if query else folder["path"].rsplit("/", 1)[-1] if folder and folder["path"] else project["name"] if project else "전체 문서"
-    active = folder["id"] if folder else next((r["id"] for r in folders if project and r["project_id"] == project["id"]), last_folder)
+    active = folder["id"] if folder else next((r["id"] for r in folders if project and r["project_id"] == project["id"]), None)
     heading = view or heading
-    title = f'<h1>{h(heading)}</h1>'
+    title = f'<h1 title="{h(heading)}">{h(heading)}</h1>'
     panel = ""
     subfolders = ""
     crumbs = ""
@@ -197,26 +237,67 @@ def home(user, csrf, folders, project, folder, notes, docs, query="", last_folde
             <form class="stack" action="/note" method="post">{hidden("csrf", csrf)}{hidden("project", project["id"])}
             {note_fields()}{related_field}<button class="primary">메모 저장</button></form></details>""" if user["admin"] else ""
             bundle = f'<a href="/projects/{project["id"]}/resume">오프라인 작업 묶음 (.zip)</a>' if notes else ""
-            panel = f"""<details open class="resume adaptive"><summary>마지막 작업 및 메모</summary><div class="section-head"><h2>마지막 작업</h2>
-            <div class="links">{new_note}{bundle}</div></div>{latest}{history}</details>"""
-    rows = "".join(f"""<tr><td><a href="/documents/{d["id"]}">{h(d["title"])}</a>
-        <small>{h(d["filename"]) if d["filename"] != d["title"] else ""} {h(d["tags"])}</small>
-        {f'<small>{index_status(d["n"],d["indexed_n"],d["indexed_at"])}</small>' if d["indexed_n"] and d["entry"].lower().endswith((".html",".htm")) else ""}
-        {f'<small>{h(d["excerpt"])}</small>' if d.get("excerpt") else ""}</td>
-        <td>{h(d["project"])}{f' / {h(d["path"])}' if d["path"] else ""}</td>
-        <td>v{d["n"]}</td><td><time datetime="{h(d["created"])}Z" data-utc>{h(d["created"])} UTC</time></td></tr>""" for d in docs)
-    table = (f'<div class="table-scroll"><table><thead><tr><th scope="col">문서</th><th scope="col">위치</th>'
-             f'<th scope="col">버전</th><th scope="col">등록 시각</th></tr></thead><tbody>{rows}</tbody></table></div>'
-             if rows else '<p class="empty">검색 결과가 없습니다.</p>' if query
-             else '<p class="empty">아직 문서가 없습니다. ＋ 업로드에서 파일이나 폴더를 선택하세요.</p>' if user["admin"] and folders
-             else '<p class="empty">표시할 문서가 없습니다.</p>')
-    return layout(heading, f"""<div class="work">{crumbs}<div class="section-head">{title}
-      <div class="page-actions">{controls}</div></div>{subfolders}{panel}{pending}
-      <section>{'<h2>문서 목록</h2>' if panel or subfolders else ""}{table}</section></div>""",
-      user, csrf, query, folders=folders, active=active)
+            panel = f"""<section class="resume"><div class="section-head"><h2>마지막 작업 및 메모</h2>
+            <div class="links">{new_note}{bundle}</div></div>{latest}{history}</section>"""
+    tools = ""
+    if controls or panel or subfolders or crumbs:
+        tools = f"""<button data-dialog="project-tools">{"폴더·메모" if panel else "폴더 관리"}</button>
+          <dialog id="project-tools"><div class="section-head"><h2>{h(project["name"])}</h2>
+          <button data-close aria-label="닫기">×</button></div>{crumbs}{subfolders}{panel}
+          <div class="page-actions">{controls}</div></dialog>"""
+    formats = sorted({d["filename"].rpartition(".")[2].lower() for d in docs})
+    choices = "".join(f'<option value="{h(ext)}">{h(ext.upper())}</option>' for ext in formats)
+    rows = "".join(document_row(d,csrf) for d in docs)
+    heads = "".join(f'<th scope="col" class="{key}"><button data-sort="{key}">{label}</button></th>'
+                    for key,label in (("name","문서명"),("place","위치"),("version","버전"),("index","화면 색인"),("date","등록일")))
+    empty = "검색 결과가 없습니다." if query else "표시할 문서가 없습니다."
+    return layout(heading, f"""<div class="library" data-view="{h(view)}">
+      <div class="list-head">{title}<span id="count">{len(docs)}</span>
+      <div class="list-actions">{tools}
+      <select id="format" aria-label="파일 형식"><option value="">모든 형식</option>{choices}</select>
+      <div class="view-mode"><button aria-pressed="true" id="single-view">{icon("list")}목록</button>
+      <button aria-pressed="false" id="split-view">{icon("split")}분할</button></div>
+      {upload_button() if user["admin"] and folders else ""}</div></div>
+      <div class="list-body"><div id="documents"><table aria-label="문서 목록">
+      <thead><tr><th class="pin" aria-label="즐겨찾기"></th>{heads}<th class="more" aria-label="문서 메뉴"></th></tr></thead>
+      <tbody>{rows}</tbody></table><p class="empty" {"hidden" if docs else ""}>{empty}</p></div>
+      <section id="pane" aria-label="문서 미리보기" hidden></section></div>
+      <div class="list-foot"><span id="range">{len(docs)}개</span>{pending}
+      <button id="density" aria-pressed="false">{icon("lines")}<span>촘촘하게</span></button></div>
+      <dialog id="row-actions"><div class="section-head"><h2></h2><button data-close aria-label="닫기">×</button></div>
+      <div class="stack"></div></dialog></div>""",
+      user, csrf, query, folders=folders, active=active, library=True, last_folder=last_folder)
 
 
-def document(user, csrf, doc, version, versions, files, preview, viewer_origin, folders, notes, actions):
+def document_row(d, csrf):
+    did, vid = d["id"], d["version_id"]
+    name, filename = h(d["title"]), h(d["filename"])
+    ext = h(d["filename"].rpartition(".")[2].lower())
+    place = h(" / ".join(filter(None,(d["project"],d["path"]))))
+    note = h(d.get("excerpt"))
+    tooltip = h(" · ".join(dict.fromkeys(filter(None,(d["title"],d["filename"],d["tags"])))))
+    indexed = d["indexed_n"] and d["entry"].lower().endswith((".html",".htm"))
+    stale = indexed and (d["indexed_n"] != d["n"] or not d["indexed_at"])
+    state = "갱신 필요" if stale else "최신" if indexed else "—"
+    status = index_status(d["n"],d["indexed_n"],d["indexed_at"]) if indexed else ""
+    stamp = h(d["created"])
+    return f"""<tr data-type="{ext}">
+      <td class="pin"><form method="post" action="/favorite">{hidden("csrf",csrf)}{hidden("document",did)}
+      <button aria-label="{name} 즐겨찾기" aria-pressed="{str(d["starred"]).lower()}" name="remove" value="{"1" if d["starred"] else ""}">{icon("star")}</button></form></td>
+      <td class="name"><a href="/documents/{did}" title="{tooltip} · {place}">{icon("file")}
+      <span><strong>{name}</strong><small class="mini">{h(d["project"])} · v{d["n"]}{" · 갱신 필요" if stale else ""}</small>
+      {f'<small class="match">{note}</small>' if d.get("excerpt") else ""}</span></a></td>
+      <td class="place" title="{place}">{place}</td><td class="version">v{d["n"]}</td>
+      <td class="index"><span class="{"stale" if stale else "fresh" if indexed else ""}" title="{h(d["indexed_at"] or "")}">{state}</span></td>
+      <td class="date"><time datetime="{stamp}Z" data-utc>{stamp}</time></td>
+      <td class="more"><button aria-label="{name} 메뉴" aria-haspopup="dialog">•••</button>
+      <template><small>{filename} · {place} · v{d["n"]}</small><small>{h(d["tags"])}</small><small>{status}</small>
+      <a href="/documents/{did}">본문 열기</a><a href="/archive/editor?version={vid}">소스 편집 및 비교</a>
+      <a href="/documents/{did}#versions">버전 이력</a><a href="/documents/{did}#details">상세 정보</a>
+      <a href="/versions/{vid}/original" download>원본 다운로드</a></template></td></tr>"""
+
+
+def document(user, csrf, doc, version, versions, files, preview, viewer_origin, folders, notes, actions, pane=False):
     history = "".join(
         f'<li><a href="/documents/{doc["id"]}?version={row["id"]}">버전 {row["n"]}</a>'
         f' <time datetime="{h(row["created"])}Z" data-utc>{h(row["created"])} UTC</time> {h(row["author"])}</li>'
@@ -229,28 +310,46 @@ def document(user, csrf, doc, version, versions, files, preview, viewer_origin, 
       <button>저장</button></form></details>""" if user["admin"] else ""
     work_log = '<section class="resume"><h2>이 버전의 작업 기록</h2>' + "".join(map(record, notes)) + "</section>" if notes else ""
     actions, source = actions
-    return layout(doc["title"], f"""<article class="document reading-page">
+    did, vid = doc["id"], version["id"]
+    tools = f"""
       <dialog id="tools" aria-label="문서 관리">
       <div class="section-head"><h2>문서 관리</h2><button data-close aria-label="닫기">×</button></div>
       {breadcrumbs(doc["project_id"], doc["project"], doc["path"], folders)}
       <h1>{h(doc["title"])}</h1>
       {'<button data-version>새 버전 올리기</button>' if user["admin"] else ''}
       <div class="links toolbar"><span>버전 {version["n"]}</span>
-      <a href="/versions/{version["id"]}/source">HTML 소스 보기</a>
+      <a href="/versions/{version["id"]}/source">소스 원문 보기</a>
       <a class="original" href="/versions/{version["id"]}/original" download>원본 다운로드 <span>{h(version["filename"])}</span></a>
-      <details><summary>버전 이력</summary><ul>{history}</ul></details>
-      <details><summary>파일 목록</summary><ul>{assets}</ul></details>{edit}</div>
-      {actions}{work_log}</dialog>{source}
-      <div class="rendered" data-doc="{doc['id']}" {"hidden" if source else ""}>
+      {edit}</div>{actions}</dialog>"""
+    controls = """
       <button id="palette" aria-label="보기 도구" aria-expanded="false">☰</button>
       <div class="reader-bar" hidden>
       <select id="display" aria-label="보기 방식"><option value="auto">자동</option><option value="pc">PC 화면</option></select>
       <button id="minus" aria-label="축소">−</button><button id="zoom" title="원래 크기">100%</button><button id="plus" aria-label="확대">＋</button>
-      <button id="fit">너비 맞춤</button><button id="exit" hidden>종료</button>
+      <button id="fit">너비 맞춤</button>
       <form class="find" role="search"><input id="find" aria-label="문서 안 찾기" placeholder="문서 안 찾기" type="search" maxlength="120"><button>찾기</button><output aria-live="polite"></output></form></div>
+      """
+    body = source or f"""<div class="rendered" data-doc="{did}">{"" if pane else controls}
       <div class="viewport"><div class="sheet"><iframe class="preview" title="{h(doc["title"])} 미리보기" src="{h(preview)}"
       data-origin="{h(viewer_origin)}" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe></div></div></div>
-      </article>""", user, csrf, folders=folders, active=doc["folder_id"], doc=doc, reader=True)
+      """
+    tabs = "".join(f'<button data-tab="{key}" aria-pressed="{str(key=="body").lower()}">{caption}</button>'
+                   for key,caption in (("body","본문"),("source","소스"),("versions","버전 이력"),("details","상세 정보")))
+    panels = f"""<div class="doc-tabs">{tabs}<a href="/archive/editor?version={vid}">편집·비교</a></div>
+      <div data-panel="body">{body}</div>
+      <pre class="source" data-panel="source" data-src="/versions/{vid}/source" hidden></pre>
+      <section data-panel="versions" hidden><h2>버전 이력</h2><ul>{history}</ul></section>
+      <section data-panel="details" hidden><h2>{h(doc["title"])}</h2>
+      {breadcrumbs(doc["project_id"],doc["project"],doc["path"],folders)}
+      <p>{h(version["filename"])} · v{version["n"]} · {h(version["author"])}</p>
+      <h2>파일 목록</h2><ul>{assets}</ul>{work_log}</section>"""
+    if pane:
+        return f"""<div class="pane-head"><button id="close-pane" aria-label="목록으로 돌아가기">{icon("back")}</button>
+          <strong class="filename">{h(doc["title"])}</strong>
+          <a href="/documents/{did}?version={vid}" title="문서 열기" aria-label="문서 열기">{icon("full")}</a></div>{panels}"""
+    exit_button = '<button id="exit" class="source-exit" hidden>종료</button>'
+    return layout(doc["title"], f'<article class="document reading-page">{tools}{panels}{exit_button}</article>',
+                  user, csrf, folders=folders, active=doc["folder_id"], doc=doc, reader=True)
 
 
 def settings(user, csrf, projects, readers, grants, tokens, folders, scoped):

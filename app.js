@@ -1,9 +1,16 @@
-for (const time of document.querySelectorAll("time[data-utc]")) {
-  const date = new Date(time.dateTime.replace(" ", "T"));
-  if (!Number.isNaN(date.valueOf())) {
-    time.textContent = new Intl.DateTimeFormat("ko-KR", {dateStyle: "medium", timeStyle: "short"}).format(date);
+const fullDate = new Intl.DateTimeFormat("ko-KR", {dateStyle:"medium", timeStyle:"short"});
+function localDates(root) {
+  for (const time of root.querySelectorAll("time[data-utc]")) {
+    const date = new Date(time.dateTime.replace(" ", "T"));
+    if (Number.isNaN(date.valueOf())) continue;
+    const pad = n => String(n).padStart(2,"0");
+    time.title = fullDate.format(date);
+    time.textContent = time.closest(".date")
+      ? pad(date.getMonth()+1)+"."+pad(date.getDate())+" "+pad(date.getHours())+":"+pad(date.getMinutes())
+      : time.title;
   }
 }
+localDates(document);
 
 const byId = id => document.getElementById(id);
 const drawer = byId("drawer");
@@ -15,7 +22,7 @@ function preference(key, value) {
   } catch { return null; }
 }
 if (drawer) {
-  const small = matchMedia("(max-width: 64rem)");
+  const small = matchMedia("(max-width: 1000px)");
   const menu = byId("menu");
   const close = drawer.querySelector(".close-menu");
   function showMenu(open) {
@@ -45,7 +52,19 @@ if (drawer) {
   for (const node of document.querySelectorAll("[data-close]")) {
     node.onclick = () => node.closest("dialog").close();
   }
-  const selected = drawer.querySelector("[aria-current]");
+  const selected = drawer.querySelector(".branch [aria-current]");
+  const active = Array.from(drawer.querySelectorAll("nav > a,.admin-links a")).find(a =>
+    a.href === location.href || (a.pathname === "/archive/tasks" && location.pathname === a.pathname &&
+      !a.search && !location.search.includes("review=")));
+  if (active) active.setAttribute("aria-current","page");
+  document.addEventListener("keydown", e => {
+    if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || e.target.closest("input,textarea,select,[contenteditable]") ||
+        document.querySelector("dialog[open]") || document.documentElement.classList.contains("reading")) return;
+    e.preventDefault();
+    const quick = document.querySelector(".quick-search input");
+    if (quick?.offsetWidth) quick.focus();
+    else byId("search").showModal();
+  });
   for (const branch of drawer.querySelectorAll(".branch")) {
     const key = "tree:" + branch.dataset.key;
     const fid = branch.dataset.folder;
@@ -140,7 +159,7 @@ if (upload) {
     setMode("version");
     dialog.showModal();
   };
-  const area = document.querySelector(".work");
+  const area = document.querySelector(".library");
   if (area) {
     area.ondragover = event => {
       if (!event.dataTransfer.types.includes("Files")) return;
@@ -296,6 +315,204 @@ async function errorText(res) {
   return page.querySelector(".login p")?.textContent || "로그인 상태와 연결을 확인하세요.";
 }
 
+function documentTabs(root) {
+  const tabs = root.querySelectorAll("[data-tab]");
+  async function activate(key) {
+    for (const tab of tabs) tab.setAttribute("aria-pressed",tab.dataset.tab === key);
+    for (const panel of root.querySelectorAll("[data-panel]")) {
+      panel.hidden = panel.dataset.panel !== key;
+    }
+    const code = root.querySelector('[data-panel="source"]');
+    if (key !== "source" || !code.dataset.src || code.dataset.loading) return;
+    code.dataset.loading = "1";
+    code.textContent = "소스를 불러오는 중…";
+    try {
+      const res = await fetch(code.dataset.src,{redirect:"error"});
+      if (!res.ok) throw Error();
+      code.textContent = await res.text();
+      delete code.dataset.src;
+    } catch {
+      code.textContent = "소스를 불러오지 못했습니다. 소스 탭을 다시 눌러 주세요.";
+    } finally { delete code.dataset.loading; }
+  }
+  for (const tab of tabs) tab.onclick = () => activate(tab.dataset.tab);
+  const initial = Array.from(tabs).find(tab => "#" + tab.dataset.tab === location.hash);
+  if (initial) activate(initial.dataset.tab);
+}
+
+const taskStatus = byId("task-status");
+if (taskStatus) {
+  taskStatus.onchange = () => {
+    const jobs = document.querySelectorAll(".job");
+    for (const job of jobs) job.hidden = !!taskStatus.value && taskStatus.value !== job.dataset.status;
+    document.querySelector(".task-list .empty").hidden = !!document.querySelector(".job:not([hidden])");
+  };
+}
+
+const library = document.querySelector(".library");
+if (library) {
+  const list = byId("documents");
+  const tbody = list.querySelector("tbody");
+  const format = byId("format");
+  const pane = byId("pane");
+  const single = matchMedia("(max-width:1000px)");
+  const density = byId("density");
+  const state = history.state || {};
+  let rows = [...tbody.rows];
+  let visible = [];
+  let request;
+  let current;
+  const compare = new Intl.Collator("ko",{numeric:true,sensitivity:"base"});
+  function range() {
+    const height = visible[0]?.offsetHeight || 1;
+    const first = Math.ceil(list.scrollTop / height);
+    const last = Math.min(visible.length, Math.floor((list.scrollTop+list.clientHeight-list.querySelector("thead").offsetHeight)/height));
+    byId("range").textContent = (height && last>first ? (first+1)+"–"+last+" / " : "")+visible.length+"개";
+  }
+  function updateList() {
+    visible = rows.filter(row => {
+      row.hidden = !!format.value && row.dataset.type !== format.value;
+      return !row.hidden;
+    });
+    byId("count").textContent = visible.length;
+    list.querySelector(".empty").hidden = !!visible.length;
+    if (current && !visible.includes(current)) showPane(visible[0]);
+    range();
+  }
+  function sort(key,reverse) {
+    const values = new Map(rows.map(row => {
+      const cell = row.querySelector("."+key);
+      return [row,key==="date" ? cell.querySelector("time").dateTime :
+        (cell.querySelector("strong") || cell).textContent.trim()];
+    }));
+    rows.sort((a,b)=>(reverse ? -1 : 1)*compare.compare(values.get(a),values.get(b)));
+    tbody.replaceChildren(...rows);
+    for (const th of list.querySelectorAll("th")) {
+      if (th.classList.contains(key)) th.setAttribute("aria-sort",reverse?"descending":"ascending");
+      else th.removeAttribute("aria-sort");
+    }
+    state.sort = key;
+    state.reverse = reverse;
+  }
+  for (const button of list.querySelectorAll("[data-sort]")) {
+    button.onclick = () => {
+      const key = button.dataset.sort;
+      sort(key,state.sort === key ? !state.reverse : key==="date");
+      list.scrollTop = 0;
+      updateList();
+    };
+  }
+  function setDensity(relaxed) {
+    library.classList.toggle("relaxed",relaxed);
+    density.setAttribute("aria-pressed",relaxed);
+    density.querySelector("span").textContent = relaxed ? "여유 있게" : "촘촘하게";
+    range();
+  }
+  density.onclick = () => {
+    setDensity(!library.classList.contains("relaxed"));
+    preference("density",density.getAttribute("aria-pressed"));
+  };
+  async function showPane(row) {
+    request?.abort();
+    current?.classList.remove("selected");
+    current = row;
+    pane.hidden = !row;
+    byId("single-view").setAttribute("aria-pressed",!row);
+    byId("split-view").setAttribute("aria-pressed",!!row);
+    if (!row) { pane.replaceChildren(); return; }
+    row.classList.add("selected");
+    const link = row.querySelector(".name a");
+    pane.textContent = "불러오는 중…";
+    request = new AbortController();
+    const {signal} = request;
+    try {
+      const res = await fetch(link.pathname+"?pane=1",{signal,redirect:"error"});
+      if (!res.ok) throw Error();
+      const html = await res.text();
+      if (signal.aborted) return;
+      // Only server-rendered panels enter the shell. Uploaded HTML stays in the sandbox.
+      pane.innerHTML = html;
+      localDates(pane);
+      documentTabs(pane);
+      byId("close-pane").onclick = closePane;
+    } catch {
+      if (!signal.aborted) {
+        const retry = link.cloneNode(true);
+        retry.textContent = "문서를 직접 열어 확인하세요.";
+        const back = document.createElement("button");
+        back.textContent = "목록으로";
+        back.onclick = closePane;
+        pane.replaceChildren(back,retry);
+      }
+    }
+  }
+  function closePane() {
+    if (history.state?.mobilePane) history.back();
+    else showPane(null);
+  }
+  byId("single-view").onclick = closePane;
+  byId("split-view").onclick = () => { if (!single.matches && !current) showPane(visible[0]); };
+  single.addEventListener("change",()=>{
+    if (single.matches && current && !history.state?.mobilePane) {
+      history.pushState({mobilePane:true},"");
+    }
+  });
+  window.addEventListener("popstate",()=>showPane(null));
+  list.addEventListener("click",e=>{
+    const row = e.target.closest("tbody tr");
+    if (!row || e.target.closest(".pin")) return;
+    if (e.target.closest(".more")) {
+      const menu = byId("row-actions");
+      menu.querySelector("h2").textContent = row.querySelector("strong").textContent;
+      menu.querySelector(".stack").replaceChildren(row.querySelector("template").content.cloneNode(true));
+      localDates(menu);
+      menu.showModal();
+      return;
+    }
+    if (e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return;
+    if (current && !single.matches) { e.preventDefault(); showPane(row); }
+    else if (!e.target.closest("a")) row.querySelector("a").click();
+  });
+  list.addEventListener("submit",async e=>{
+    e.preventDefault();
+    const button = e.target.querySelector("button");
+    const data = new FormData(e.target);
+    data.set("remove",button.value);
+    data.set("inline","1");
+    button.disabled = true;
+    try {
+      const res = await fetch("/favorite",{method:"POST",body:data,redirect:"error"});
+      if (!res.ok) throw Error();
+      const {starred} = await res.json();
+      button.value = starred ? "1" : "";
+      button.setAttribute("aria-pressed",starred);
+      if (!starred && library.dataset.view === "즐겨찾기") {
+        button.closest("tr").remove();
+        rows = [...tbody.rows];
+        updateList();
+      }
+    } catch { alert("즐겨찾기를 저장하지 못했습니다. 다시 로그인하거나 권한을 확인하세요."); }
+    finally { button.disabled = false; }
+  });
+  format.onchange = () => { list.scrollTop = 0; updateList(); };
+  if (state.format) format.value = state.format;
+  if (state.sort) sort(state.sort,state.reverse);
+  else if (library.dataset.view !== "최근 열람") {
+    state.sort = "date";
+    state.reverse = true;
+    list.querySelector("th.date").setAttribute("aria-sort","descending");
+  }
+  setDensity(preference("density")==="true");
+  updateList();
+  list.scrollTop = state.top || 0;
+  list.onscroll = range;
+  new ResizeObserver(range).observe(list);
+  window.addEventListener("pagehide",()=>{
+    byId("row-actions").close();
+    history.replaceState({...state,top:list.scrollTop,format:format.value},"");
+  });
+}
+
 const find = document.querySelector(".find");
 const preview = document.querySelector(".preview");
 if (find && preview) {
@@ -318,33 +535,32 @@ if (find && preview) {
   });
 }
 
-const compact = matchMedia("(max-width: 64rem)");
-for (const panel of document.querySelectorAll(".adaptive")) {
-  const update = () => { panel.open = !compact.matches; };
-  compact.addEventListener("change", update);
-  update();
-}
-
 const reader = document.querySelector(".rendered:not([hidden])");
 const expand = byId("expand");
 const page = document.querySelector(".reading-page");
 if (page) {
-  const target = reader || page.querySelector(".source");
-  const leave = byId("exit");
-  if (!reader) {
-    target.before(leave);
-    leave.className = "source-exit";
+  documentTabs(page);
+  const back = byId("back-list");
+  if (document.referrer) {
+    const previous = new URL(document.referrer);
+    if (previous.origin===location.origin && previous.pathname==="/") {
+      back.href = previous.href;
+      back.onclick = e => {
+        if (history.length>1 && !e.ctrlKey && !e.metaKey && !e.shiftKey) { e.preventDefault(); history.back(); }
+      };
+    }
   }
+  const leave = byId("exit");
   function full(value) {
-    (reader || page).classList.toggle("expanded",value);
+    page.classList.toggle("expanded",value);
     document.documentElement.classList.toggle("reading",value);
     drawer.inert = document.querySelector(".top").inert = value;
     leave.hidden = !value;
-    (value ? (reader ? byId("palette") : leave) : expand).focus({preventScroll:true});
+    (value ? leave : expand).focus({preventScroll:true});
   }
   expand.onclick = async () => {
     full(true);
-    try { await (reader || page).requestFullscreen?.(); }
+    try { await page.requestFullscreen?.(); }
     catch { /* The fixed layout also works without browser fullscreen. */ }
   };
   leave.onclick = () => {

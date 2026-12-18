@@ -210,6 +210,45 @@ class WorkspaceTests(unittest.TestCase):
         return call(route, "POST", urlencode({"csrf":self.csrf,**fields}).encode(),
                     "application/x-www-form-urlencoded",self.owner)
 
+    def test_workspace_list(self):
+        self.browser_upload("Report.html",b"<title>Report</title>")
+        self.archive_post("/favorite",document=1)
+        page = call("/",cookie=self.owner)[2].decode()
+        self.assertIn('data-type="html"',page)
+        self.assertIn('aria-pressed="true"',page)
+        self.assertIn('href="/archive/editor?version=1"',page)
+        self.assertIn('id="density"',page)
+        self.assertIn("Report.html",call("/?q=01",cookie=self.owner)[2].decode())
+        result = self.archive_post("/favorite",document=1,remove="1",inline=1)
+        self.assertEqual(json.loads(result[2]),{"starred":False})
+        self.assertNotIn("Report.html",call("/?favorites=1",cookie=self.owner)[2].decode())
+        self.assertNotIn("Report.html",call("/",cookie=self.login("reader")[0])[2].decode())
+
+    def test_workspace_reader(self):
+        self.browser_upload("Report.html",b"<title>Report</title><script>unsafe()</script>")
+        self.browser_upload("Test.java",b"class A { /* <script>bad()</script> */ }")
+        url = "/documents/1?pane=1"
+        self.assertEqual(call(url,cookie=self.login("reader")[0])[0],404)
+        pane = call(url,cookie=self.owner)[2].decode()
+        self.assertNotIn("<script>unsafe()",pane)
+        self.assertIn('sandbox="allow-scripts"',pane)
+        self.assertIn('data-panel="versions"',pane)
+        self.assertNotIn('id="drawer"',pane)
+        code = call("/documents/2?pane=1",cookie=self.owner)[2].decode()
+        self.assertIn("&lt;script&gt;bad()",code)
+        self.assertNotIn("<iframe",code)
+        self.assertEqual(call(url+"&version=2",cookie=self.owner)[0],404)
+
+    def test_workspace_tasks(self):
+        self.task_pair()
+        url = "/archive/tasks?review=1"
+        self.assertNotIn("Two files",call(url,cookie=self.owner)[2].decode())
+        self.archive_post("/archive/task",project=1,title="Waiting",status="검증 대기")
+        self.assertIn("Waiting",call(url,cookie=self.owner)[2].decode())
+        self.browser_upload("One.java",b"new content",document=1)
+        self.assertIn("Two files",call(url,cookie=self.owner)[2].decode())
+        self.assertNotIn("Two files",call(url,cookie=self.login("reader")[0])[2].decode())
+
     def test_source_edit_tags_restore_and_trash(self):
         self.assertEqual(self.browser_upload("App.java", b"class App {}")[0],303)
         self.assertIn(b"class App",call("/archive/editor?version=1",cookie=self.owner)[2])

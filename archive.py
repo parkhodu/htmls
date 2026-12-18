@@ -18,7 +18,8 @@ def pending_tasks(con, user):
         WHERE t.status<>'완료' AND (? OR p.id IN (SELECT project_id FROM grants WHERE user_id=?))
         ORDER BY t.updated DESC,t.id DESC LIMIT 5""",(user["admin"],user["id"]))
     items = "".join(f'<li><a href="/archive/tasks?task={r["id"]}">{h(r["title"])}</a> / {h(r["name"])} / {r["status"]}</li>' for r in rows)
-    return f'<details open class="resume adaptive"><summary>진행 중인 작업</summary><h2>진행 중인 작업</h2><ul>{items}</ul></details>' if items else ""
+    return (f'<button data-dialog="pending">진행 중인 작업</button><dialog id="pending"><div class="section-head">'
+            f'<h2>진행 중인 작업</h2><button data-close aria-label="닫기">×</button></div><ul>{items}</ul></dialog>') if items else ""
 
 
 def favorite(con, uid, doc, values):
@@ -374,17 +375,21 @@ def task_files(con, tid):
         WHERE tv.task=? AND d.id NOT IN (SELECT item FROM trash WHERE kind='doc') ORDER BY f.path,v.filename""", (tid,)).fetchall()
 
 
-def changed_files(con, tid):
-    # Compare original bytes, including ZIP assets and line endings.
-    return con.execute("""SELECT head.id,head.n,head.document_id,head.filename,f.path,
-        base.id AS base_id,base.n AS base_n,base.filename AS base_name
+CHANGED_VERSIONS = """
         FROM task_versions tv JOIN versions base ON base.id=tv.version
         JOIN documents d ON d.id=base.document_id JOIN folders f ON f.id=d.folder_id
         JOIN tasks t ON t.id=tv.task AND t.project_id=f.project_id
         JOIN versions head ON head.document_id=d.id AND head.n=(
             SELECT max(n) FROM versions WHERE document_id=d.id)
-        WHERE tv.task=? AND head.n>base.n AND d.id NOT IN (SELECT item FROM trash WHERE kind='doc')
-        AND (head.filename<>base.filename OR head.original<>base.original)
+        WHERE head.n>base.n AND d.id NOT IN (SELECT item FROM trash WHERE kind='doc')
+        AND (head.filename<>base.filename OR head.original<>base.original)"""
+
+
+def changed_files(con, tid):
+    # Compare original bytes, including ZIP assets and line endings.
+    return con.execute("""SELECT head.id,head.n,head.document_id,head.filename,f.path,
+        base.id AS base_id,base.n AS base_n,base.filename AS base_name
+        """ + CHANGED_VERSIONS + """ AND tv.task=?
         ORDER BY f.path,head.filename,base.n""", (tid,)).fetchall()
 
 
@@ -552,17 +557,32 @@ def screen(con, path, params, user, csrf, projects, folders):
         else:
             content += f'<p>{task["status"]}</p><pre>{h(task["instructions"])}</pre><pre>{h(task["checklist"])}</pre>'
     elif path == "/archive/tasks":
-        title = "작업 관리"
-        content += '<h1>작업 관리</h1><a href="/archive/offline">오프라인 편집기 다운로드</a>'
+        review = params.get("review") == "1"
+        title = "변경 검토" if review else "작업 목록"
+        content = f'<article class="document task-list"><div class="list-head"><h1>{title}</h1><div class="list-actions">'
+        options = "".join(f'<option>{state}</option>' for state in STATES)
+        content += f'<select id="task-status" aria-label="진행 상태"><option value="">모든 상태</option>{options}</select>'
         if user["admin"] and projects:
             choices = "".join(f'<option value="{p["id"]}">{h(p["name"])}</option>' for p in projects)
-            content += f"""<form class="links toolbar" action="/archive/task" method="post">{hidden("csrf",csrf)}
+            content += f"""<button class="primary" data-dialog="new-task">＋ 새 작업</button>
+            <dialog id="new-task"><div class="section-head"><h2>새 작업</h2><button data-close>닫기</button></div>
+            <form class="stack" action="/archive/task" method="post">{hidden("csrf",csrf)}
             <select name="project" aria-label="프로젝트">{choices}</select><input name="title" required placeholder="새 작업명">
-            <button class="primary">작업 만들기</button></form>"""
-        for project in projects:
-            rows = con.execute("SELECT * FROM tasks WHERE project_id=? ORDER BY updated DESC,id DESC", (project["id"],))
-            for row in rows:
-                content += f'<p class="toolbar">{h(project["name"])} / <a href="?task={row["id"]}">{h(row["title"])}</a> {row["status"]}</p>'
+            <button class="primary">작업 만들기</button></form></dialog>"""
+        content += '</div></div>'
+        if review:
+            content += '<p>검증 대기 중이거나 연결한 버전 이후 파일이 바뀐 작업입니다.</p>'
+        condition = " AND (job.status='검증 대기' OR EXISTS (SELECT 1 " + CHANGED_VERSIONS + " AND tv.task=job.id))" if review else ""
+        jobs = con.execute("""SELECT job.id,job.title,job.status,job.updated,p.name,
+            (SELECT count(*) FROM task_versions WHERE task=job.id) total FROM tasks job
+            JOIN projects p ON p.id=job.project_id
+            WHERE (? OR p.id IN (SELECT project_id FROM grants WHERE user_id=?))""" + condition +
+            " ORDER BY job.updated DESC,job.id DESC",(user["admin"],user["id"]))
+        entries = "".join(f"""<a class="job" data-status="{h(row['status'])}" href="?task={row['id']}"><strong>{h(row['title'])}</strong>
+            <span>{h(row['name'])}</span><span>{row['total']}개 파일</span><span>{h(row['status'])}</span>
+            <time datetime="{h(row['updated'])}Z" data-utc>{h(row['updated'])}</time></a>""" for row in jobs)
+        content += entries + f'<p class="empty" {"hidden" if entries else ""}>표시할 작업이 없습니다.</p>'
+        content += '<a class="toolbar" href="/archive/offline">오프라인 편집기 다운로드</a>'
     else:
         raise ValueError("페이지를 확인하세요.")
     return response(layout(title,content+"</article>",user,csrf,folders=folders))

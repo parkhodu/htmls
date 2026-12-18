@@ -193,7 +193,7 @@ def list_documents(con, projects, project, folder, keyword, folders):
         params.append(folder["id"])
     allowed = {f["id"] for f in folders}
     select_body = "v.body || ' ' || coalesce((SELECT content FROM screen_text WHERE version_id=v.id),'') AS body" if keyword else "'' body"
-    rows = con.execute(f"""SELECT d.folder_id,d.id,d.title,p.name project,f.path,v.n,v.created,v.filename,v.entry,sv.n AS indexed_n,st.updated AS indexed_at,coalesce((SELECT tags FROM labels WHERE doc=d.id),'') tags,{select_body} FROM documents d
+    rows = con.execute(f"""SELECT d.folder_id,d.id,d.title,p.name project,f.path,v.id version_id,v.n,v.created,v.filename,v.entry,sv.n AS indexed_n,st.updated AS indexed_at,coalesce((SELECT tags FROM labels WHERE doc=d.id),'') tags,{select_body} FROM documents d
         JOIN folders f ON f.id=d.folder_id JOIN projects p ON p.id=f.project_id
         JOIN versions v ON v.id=(SELECT id FROM versions WHERE document_id=d.id ORDER BY n DESC LIMIT 1)
         LEFT JOIN versions sv ON sv.id=(SELECT x.id FROM versions x JOIN screen_text t ON t.version_id=x.id
@@ -208,7 +208,7 @@ def list_documents(con, projects, project, folder, keyword, folders):
         doc = dict(row)
         content = normalize(doc.pop("body"))
         index = content.find(needle) if needle else -1
-        if needle and index < 0 and needle not in normalize(doc["title"] + " " + doc["tags"] + " " + doc["filename"]):
+        if needle and index < 0 and needle not in normalize(doc["title"] + " " + doc["tags"] + " " + doc["filename"] + " " + doc["project"] + " " + doc["path"]):
             continue
         if index >= 0:
             doc["excerpt"] = content[max(0, index - 40):index + len(needle) + 70].strip()
@@ -351,6 +351,8 @@ def app_route(env, con):
             doc = document(con, number(values.get("document")))
             document_allowed(con, user, doc)
             archive.favorite(con, user["id"], doc["id"], values)
+            if values.get("inline"):
+                return as_json({"starred":not values.get("remove")})
             return go(f"/documents/{doc['id']}")
         if not user["admin"]:
             raise WebError(403, "읽기 전용 계정입니다.")
@@ -511,8 +513,10 @@ def app_route(env, con):
             project_allowed(con, user, project["id"])
         keyword = params.get("q", "").strip()[:160]
         docs = list_documents(con, library, project, folder, keyword, folders)
+        starred = {row[0] for row in con.execute("SELECT doc FROM favorites WHERE user=?", (user["id"],))}
+        for doc in docs:
+            doc["starred"] = doc["id"] in starred
         if params.get("favorites"):
-            starred = {row[0] for row in con.execute("SELECT doc FROM favorites WHERE user=?", (user["id"],))}
             docs = [doc for doc in docs if doc["id"] in starred]
         elif params.get("recent"):
             opened = {row["doc"]:row["opened"] for row in con.execute("SELECT doc,opened FROM views WHERE user=?", (user["id"],))}
@@ -548,7 +552,7 @@ def app_route(env, con):
         preview = f"{VIEWER_ORIGIN}/view/{capability}/{quote(ver['entry'])}"
         notes = con.execute(NOTES_SQL + " WHERE n.version_id=? ORDER BY n.id DESC", (selected,)).fetchall()
         return response(pages.document(user, csrf, doc, ver, versions, files, preview, VIEWER_ORIGIN, folders, notes,
-                                       archive.document_actions(con, user, csrf, doc, ver)))
+                                       archive.document_actions(con, user, csrf, doc, ver), pane=params.get("pane")=="1"))
     if matched := re.fullmatch(r"/versions/(\d+)/(original|source|file)", path):
         ver = version(con, int(matched[1]))
         doc = document(con, ver["document_id"])
