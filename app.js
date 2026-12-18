@@ -68,6 +68,7 @@ if (drawer) {
     if (quick?.offsetWidth) quick.focus();
     else byId("search").showModal();
   });
+  const fileIcon = drawer.querySelector('nav > a[href="/"] .glyph');
   for (const branch of drawer.querySelectorAll(".branch")) {
     const key = "tree:" + branch.dataset.key;
     const fid = branch.dataset.folder;
@@ -85,8 +86,12 @@ if (drawer) {
           const link = document.createElement("a");
           link.href = "/documents/" + file.id;
           link.textContent = file.filename;
+          if (fileIcon) link.prepend(fileIcon.cloneNode(true));
           link.title = file.title;
-          if (link.pathname === location.pathname) link.setAttribute("aria-current","page");
+          if (link.pathname === location.pathname) {
+            selected?.removeAttribute("aria-current");
+            link.setAttribute("aria-current","page");
+          }
           files.append(link);
         }
       } catch {
