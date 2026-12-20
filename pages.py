@@ -29,6 +29,7 @@ ICONS = {
     "back": "M20 12H4m7-7-7 7 7 7",
     "lines": "M3 4h18M3 9h18M3 14h18M3 19h18",
     "full": "M9 4H4v5m11-5h5v5M4 15v5h5m6 0h5v-5",
+    "external": "M10 5H4v15h15v-6M14 4h6v6M20 4 10 14",
     "x": "m6 6 12 12M6 18 18 6",
 }
 
@@ -132,7 +133,7 @@ def uploader(csrf, folders, active, doc):
     <div class="section-head"><h2 id="upload-title">업로드</h2><button data-close aria-label="닫기">×</button></div>
     <form class="stack" id="upload" action="/upload" method="post" enctype="multipart/form-data" data-doc="{doc['id'] if doc else ''}">
       {hidden("csrf",csrf)}
-      <label>등록 방식<select id="mode"><option value="file">파일 올리기 · HTML, 소스, ZIP</option>
+      <label>등록 방식<select id="mode"><option value="file">파일 올리기 · HTML, PDF, Word, Excel, 소스, ZIP</option>
       <option value="folder">폴더 올리기 · 경로 유지</option>{version}</select></label>
       <label>저장 위치<select name="folder" required>{options}</select></label>
       <label id="single">업로드할 파일 · 최대 24MB<input name="file" type="file" required></label>
@@ -288,6 +289,11 @@ def home(user, csrf, folders, project, folder, notes, docs, query="", last_folde
       user, csrf, query, folders=folders, active=active, library=True, last_folder=last_folder)
 
 
+def new_window_link(did, vid):
+    return (f'<a class="new-window" href="/documents/{did}?version={vid}" '
+            f'target="_blank" rel="noopener noreferrer">{icon("external")}새 창에서 보기</a>')
+
+
 def document_row(d, csrf):
     did, vid = d["id"], d["version_id"]
     name, filename = h(d["title"]), h(d["filename"])
@@ -311,7 +317,8 @@ def document_row(d, csrf):
       <td class="date"><time datetime="{stamp}Z" data-utc>{stamp}</time></td>
       <td class="more"><button aria-label="{name} 메뉴" aria-haspopup="dialog">•••</button>
       <template><small>{filename} · {place} · v{d["n"]}</small><small>{h(d["tags"])}</small><small>{status}</small>
-      <a href="/documents/{did}">본문 열기</a><a href="/archive/editor?version={vid}">소스 편집 및 비교</a>
+      <a href="/documents/{did}">본문 열기</a>{new_window_link(did, vid)}
+      <a href="/archive/editor?version={vid}">소스 편집 및 비교</a>
       <a href="/documents/{did}#versions">버전 이력</a><a href="/documents/{did}#details">상세 정보</a>
       <a href="/versions/{vid}/original" download>원본 다운로드</a></template></td></tr>"""
 
@@ -368,13 +375,23 @@ def document(user, csrf, doc, version, versions, files, preview, viewer_origin, 
       <button id="fit">너비 맞춤</button>
       <form class="find" role="search"><input id="find" aria-label="문서 안 찾기" placeholder="문서 안 찾기" type="search" maxlength="120"><button>찾기</button><output aria-live="polite"></output></form></div>
       """
+    pdf = version["entry"].lower().endswith(".pdf")
+    if pdf:
+        source = (f'<iframe class="preview" title="{h(doc["title"])} PDF 미리보기" '
+                  f'src="{h(preview)}" referrerpolicy="no-referrer"></iframe>'
+                  f'<a href="{h(preview)}" target="_blank" rel="noopener noreferrer">PDF 미리보기 새 탭에서 열기</a>')
     body = source or f"""<div class="rendered" data-doc="{did}">{"" if pane else controls}
       <div class="viewport"><div class="sheet"><iframe class="preview" title="{h(doc["title"])} 미리보기" src="{h(preview)}"
       data-origin="{h(viewer_origin)}" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe></div></div></div>
       """
     tabs = "".join(f'<button data-tab="{key}" aria-pressed="{str(key=="body").lower()}">{caption}</button>'
                    for key,caption in (("body","본문"),("source","소스"),("versions","버전 이력"),("details","상세 정보")))
-    panels = f"""<div class="doc-tabs">{tabs}<a href="/archive/editor?version={vid}">편집·비교</a></div>
+    if pdf:
+        tabs = "".join(f'<button data-tab="{key}" aria-pressed="{str(key == "body").lower()}">{caption}</button>'
+                       for key, caption in (("body", "본문"), ("versions", "버전 이력"), ("details", "상세 정보")))
+    edit_link = "" if pdf else f'<a href="/archive/editor?version={vid}">편집·비교</a>'
+    new_window = new_window_link(did, vid)
+    panels = f"""<div class="doc-tabs">{tabs}{edit_link}{"" if pane else new_window}</div>
       <div data-panel="body">{body}</div>
       <pre class="source" data-panel="source" data-src="/versions/{vid}/source" hidden></pre>
       <section data-panel="versions" aria-label="버전 이력" hidden>
@@ -394,14 +411,14 @@ def document(user, csrf, doc, version, versions, files, preview, viewer_origin, 
       </section>"""
     if pane:
         return f"""<div class="pane-head"><button id="close-pane" aria-label="목록으로 돌아가기">{icon("back")}</button>
-          <strong class="filename">{h(doc["title"])}</strong>
+          <strong class="filename">{h(doc["title"])}</strong>{new_window}
           <a href="/documents/{did}?version={vid}" title="문서 열기" aria-label="문서 열기">{icon("full")}</a></div>{panels}"""
     exit_button = '<button id="exit" class="source-exit" hidden>종료</button>'
     return layout(doc["title"], f'<article class="document reading-page">{tools}{panels}{exit_button}</article>',
                   user, csrf, folders=folders, active=doc["folder_id"], doc=doc, reader=True)
 
 
-def settings(user, csrf, projects, readers, grants, tokens, folders, scoped, params):
+def settings(user, csrf, projects, readers, grants, tokens, folders, scoped, params, app_origin):
     tab = params.get("tab")
     tabs = {"projects":("프로젝트",projects), "accounts":("계정·권한",readers), "tokens":("MCP 토큰",tokens)}
     if tab not in tabs:
@@ -492,16 +509,20 @@ def settings(user, csrf, projects, readers, grants, tokens, folders, scoped, par
         elif not projects:
             rows.append('<p>열람 권한을 지정하려면 먼저 <a href="/settings">프로젝트를 만드세요.</a></p>')
     else:
-        action = ""
         empty = "발급한 토큰이 없습니다."
-        if projects:
-            action = '<button class="primary" data-dialog="new-token">＋ 토큰 발급</button>'
-            dialogs.append(dialog("new-token","MCP 토큰 발급",form("/settings/token",f"""
+        action = '<button class="primary" data-dialog="new-token">＋ 토큰 발급</button>'
+        dialogs.append(dialog("new-token","MCP 토큰 발급",form("/settings/token",f"""
               <label>에이전트 이름<input name="name" required maxlength="100" autofocus></label>
-              <label>허용 프로젝트<select name="project" required><option value="">선택하세요</option>{options}</select></label>
-              <p>선택한 프로젝트에 문서를 등록할 수 있습니다. 토큰은 한 번만 표시됩니다.</p>""","토큰 발급")))
-        else:
-            empty = "토큰을 발급하려면 먼저 프로젝트를 만드세요."
+              <label>허용 프로젝트<select name="project" required><option value="">선택하세요</option><option value="create">프로젝트 생성 및 생성한 프로젝트에 등록</option>{options}</select></label>
+              <p>선택한 권한으로 문서를 등록할 수 있습니다. 토큰은 한 번만 표시됩니다.</p>""","토큰 발급")))
+        rows.append(f"""<details><summary>다른 PC에서 원격 MCP 연결하기</summary>
+          <label>Streamable HTTP 주소<input readonly value="{h(app_origin)}/mcp"></label>
+          <p>클라이언트에서 Bearer 인증을 선택하고 발급받은 토큰을 등록하세요.</p>
+          <p>Codex CLI에서는 토큰을 환경 변수 DOCS_AGENT_TOKEN에 저장한 뒤 아래 명령을 실행하세요.</p>
+          <pre class="source">codex mcp add devarchive --url "{h(app_origin)}/mcp" --bearer-token-env-var DOCS_AGENT_TOKEN</pre>
+          </details>""")
+        if not tokens:
+            rows.append(f"<p>{empty}</p>")
         for token in tokens:
             inputs = hidden("name",token["name"])+hidden("revoke","1")
             remove = revoke("/settings/token", inputs, token["name"]+" · "+token["project"],"토큰 회수")

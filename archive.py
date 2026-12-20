@@ -41,7 +41,8 @@ def document_actions(con, user, csrf, doc, ver):
     tags = con.execute("SELECT tags FROM labels WHERE doc=?", (did,)).fetchone()
     labels = tags[0] if tags else ""
     vid = ver["id"]
-    action = f'<a href="/archive/editor?version={vid}">소스 편집 및 비교</a>' + star
+    binary = ver["entry"].lower().endswith(".pdf")
+    action = star if binary else f'<a href="/archive/editor?version={vid}">소스 편집 및 비교</a>' + star
     if user["admin"]:
         action += f"""<details><summary>태그 편집</summary><form class="links" action="/archive/tags" method="post">
         {hidden("csrf",csrf)}{hidden("document",did)}<input name="tags" aria-label="태그" value="{h(labels)}" maxlength="300">
@@ -62,7 +63,7 @@ def document_actions(con, user, csrf, doc, ver):
             <label>검색에 포함할 글자 (비우고 저장하면 삭제)<textarea rows="6" name="content" id="snapshot" maxlength="100000">{h(snapshot["content"] if snapshot and snapshot["n"] == ver["n"] else "")}</textarea></label>
             <button>검색 내용 저장</button></form></details>"""
     code = ""
-    if not ver["entry"].lower().endswith((".html", ".htm")):
+    if not binary and not ver["entry"].lower().endswith((".html", ".htm")):
         source = con.execute("SELECT data FROM assets WHERE version_id=? AND name=?", (vid, ver["entry"])).fetchone()
         code = f'<pre class="source">{h(text(source[0]))}</pre>'
     return f'<div class="links">{action}</div><p>{h(labels)}</p>', code
@@ -79,6 +80,9 @@ def editor(con, user, csrf, params, folders):
     ver = version(con, number(params.get("version")))
     doc = document(con, ver["document_id"])
     document_allowed(con, user, doc)
+    if ver["entry"].lower().endswith(".pdf"):
+        from app import WebError
+        raise WebError(400, "PDF 및 Office 문서는 새 파일을 올려 수정하세요.")
     history = con.execute("SELECT id,n FROM versions WHERE document_id=? ORDER BY n DESC", (doc["id"],)).fetchall()
     prior = next((row["id"] for row in history if row["n"] < ver["n"]), ver["id"])
     base = number(params.get("base", prior))
@@ -137,6 +141,8 @@ def save(con, fields, user):
     if fields.get("restore"):
         fields["done"] = f'버전 {ver["n"]} 복원'
     else:
+        if ver["entry"].lower().endswith(".pdf"):
+            raise ValueError("PDF 및 Office 문서는 새 파일을 올려 수정하세요.")
         content = fields["content"].replace("\r\n", "\n")
         old = text(assets[ver["entry"]])
         if "\r\n" in old:

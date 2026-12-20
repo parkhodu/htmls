@@ -380,6 +380,14 @@ function applyFileTabs(frame,mode) {
   frame.contentWindow.postMessage({command:"file-tabs-mode",mode},"*");
 }
 
+document.addEventListener("click", event => {
+  const link = event.target.closest("a.new-window");
+  if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  window.open(link.href, "_blank", "popup,noopener,noreferrer");
+  link.closest("dialog")?.close();
+});
+
 function documentTabs(root) {
   const rendered = root.querySelector(".rendered");
   if (rendered) {

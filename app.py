@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import pages
 import archive
+import mcp_upload
 from storage import LIMIT, database, digest, ensure_folder, normalize, password_hash, safe_name, text, upload, write_note
 
 ROOT = Path(__file__).resolve().parent
@@ -217,17 +218,19 @@ def list_documents(con, projects, project, folder, keyword, folders):
 
 
 def api(env, con, path, method):
+    if path == "/mcp" and env.get("HTTP_ORIGIN") not in (None, APP_ORIGIN):
+        raise WebError(403, "MCP 요청 출처를 확인하세요.")
     authorization = env.get("HTTP_AUTHORIZATION", "")
     raw = authorization.removeprefix("Bearer ")
     key = digest(raw)
     token = con.execute("SELECT * FROM tokens WHERE hash=?", (key,)).fetchone()
     if raw == authorization or not token:
         raise WebError(401, "에이전트 인증이 필요합니다.")
+    if path == "/mcp":
+        return mcp_route(env, con, token, method)
     if path == "/api/folders" and method == "GET":
-        folders = con.execute("""SELECT f.id,f.path,p.name project FROM folders f JOIN projects p ON p.id=f.project_id
-                                 WHERE p.id=? AND f.id NOT IN (SELECT item FROM trash WHERE kind='folder') ORDER BY f.path""", (token["project_id"],))
-        return as_json([dict(f) for f in folders])
-    if path not in {"/api/upload", "/api/import"} or method != "POST":
+        return as_json(agent_folders(con, token))
+    if path not in {"/api/upload", "/api/import", "/api/projects", "/api/folders"} or method != "POST":
         raise WebError(404, "요청을 찾을 수 없습니다.")
     if not env.get("CONTENT_TYPE", "").startswith("application/json"):
         raise WebError(415, "JSON 요청이 필요합니다.")
@@ -235,11 +238,103 @@ def api(env, con, path, method):
     data = json.loads(payload)
     if not isinstance(data, dict):
         raise ValueError("업로드 정보가 필요합니다.")
+    return as_json(*agent_write(con, token, path, data, payload))
+
+
+def agent_folders(con, token):
+    folders = con.execute("""SELECT f.id,f.path,p.name project,p.id project_id
+        FROM folders f JOIN projects p ON p.id=f.project_id
+        WHERE (p.id=? OR p.id IN (SELECT project_id FROM token_projects WHERE token_hash=?))
+        AND f.id NOT IN (SELECT item FROM trash WHERE kind='folder') ORDER BY p.name,f.path""",
+        (token["project_id"], token["hash"]))
+    return [dict(f) for f in folders]
+
+
+def mcp_route(env, con, token, method):
+    if method != "POST":
+        return response(status=405, headers=[("Allow", "POST")])
+    if env.get("CONTENT_TYPE", "").split(";")[0].strip().lower() != "application/json":
+        raise WebError(415, "JSON 요청이 필요합니다.")
+    protocol = env.get("HTTP_MCP_PROTOCOL_VERSION")
+    if protocol and protocol not in mcp_upload.PROTOCOL_VERSIONS:
+        raise WebError(400, "지원하지 않는 MCP 버전입니다.")
+    reply = {"jsonrpc": "2.0", "id": None}
+    try:
+        message = json.loads(body(env))
+    except (ValueError, RecursionError):
+        return as_json({**reply, "error": {"code": -32700, "message": "Parse error"}}, 400)
+    if (not isinstance(message, dict) or message.get("jsonrpc") != "2.0"
+            or not isinstance(message.get("method"), str) or not isinstance(message.get("params", {}), dict)
+            or ("id" in message and type(message["id"]) not in (str, int))):
+        return as_json({**reply, "error": {"code": -32600, "message": "Invalid Request"}}, 400)
+    if "id" not in message:
+        return response(status=202)
+    reply["id"] = message["id"]
+
+    def invoke(name, args):
+        data = mcp_upload.http_arguments(name, args)
+        if name == "get_authoring_guide":
+            return {"guide": mcp_upload.AUTHORING_GUIDE + "\n원격 MCP에는 경로 대신 원문 또는 Base64 파일 내용을 전송하세요."}
+        if name == "list_folders":
+            return agent_folders(con, token)
+        path = {"create_project": "/api/projects", "create_folder": "/api/folders",
+                "upload_source_folder": "/api/import"}.get(name, "/api/upload")
+        payload = json.dumps(data, sort_keys=True, ensure_ascii=False).encode()
+        if len(payload) > LIMIT * 4 // 3 + 256 * 1024:
+            raise ValueError("파일 합계는 24MB까지 지원합니다.")
+        try:
+            with con:
+                result, _ = agent_write(con, token, path, data, payload)
+                return result
+        except WebError as error:
+            raise ValueError(error.message) from error
+        except sqlite3.IntegrityError as error:
+            raise ValueError("이미 사용 중인 이름입니다.") from error
+
+    try:
+        reply["result"] = mcp_upload.dispatch(message, tools=mcp_upload.HTTP_TOOLS, invoke=invoke)
+    except LookupError:
+        reply["error"] = {"code": -32601, "message": "Method not found"}
+    return as_json(reply)
+
+
+def agent_write(con, token, path, data, payload):
+    key = token["hash"]
     receipt = data.get("request_id", "")
     if not isinstance(receipt, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{8,100}", receipt):
         raise ValueError("요청 ID가 필요합니다.")
     content_hash = hashlib.sha256(payload).hexdigest()
     con.execute("BEGIN IMMEDIATE")
+    allowed_projects = """(project_id=? OR project_id IN
+        (SELECT project_id FROM token_projects WHERE token_hash=?))"""
+    if path in {"/api/projects", "/api/folders"}:
+        prior = con.execute("SELECT * FROM creation_receipts WHERE token_hash=? AND request_id=?",
+                            (key, receipt)).fetchone()
+        creation_digest = path + ":" + content_hash
+        if prior:
+            if prior["digest"] != creation_digest:
+                raise WebError(409, "이미 다른 요청에 사용한 ID입니다.")
+            return json.loads(prior["result"]), 200
+        if path == "/api/projects":
+            if token["project_id"] is not None:
+                raise WebError(403, "프로젝트 생성용 토큰이 필요합니다.")
+            name = data.get("name")
+            if not isinstance(name, str) or not 0 < len(name.strip()) <= 120:
+                raise ValueError("프로젝트 이름을 1~120자로 입력하세요.")
+            pid, fid = create_project(con, name.strip())
+            con.execute("INSERT INTO token_projects VALUES(?,?)", (key, pid))
+        else:
+            pid = number(data.get("project"))
+            find(con, f"SELECT project_id FROM (SELECT id AS project_id FROM projects) WHERE project_id=? AND {allowed_projects}",
+                 (pid, token["project_id"], key))
+            name = data.get("path")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("폴더 경로를 입력하세요.")
+            fid = create_folder(con, pid, safe_name(name.strip()))
+        result = {"project": pid, "folder": fid, "url": f"{APP_ORIGIN}/?project={pid}&folder={fid}"}
+        con.execute("INSERT INTO creation_receipts VALUES(?,?,?,?)",
+                    (key, receipt, creation_digest, json.dumps(result)))
+        return result, 201
     if path == "/api/import":
         prior = con.execute("SELECT * FROM imports WHERE token_hash=? AND request_id=?", (key, receipt)).fetchone()
         if prior:
@@ -247,22 +342,24 @@ def api(env, con, path, method):
                 raise WebError(409, "이미 다른 요청에서 사용한 ID입니다.")
             tid = prior["task_id"]
         else:
-            folder = find(con, """SELECT * FROM folders WHERE id=? AND project_id=?
-                AND id NOT IN (SELECT item FROM trash WHERE kind='folder')""", (number(data.get("folder")), token["project_id"]))
+            folder = find(con, f"""SELECT * FROM folders WHERE id=? AND {allowed_projects}
+                AND id NOT IN (SELECT item FROM trash WHERE kind='folder')""",
+                (number(data.get("folder")), token["project_id"], key))
             items = data.get("sources")
             if not isinstance(items, list) or not items:
                 raise ValueError("폴더에 등록할 소스가 없습니다.")
             link = archive.import_files(con,folder,[decode_file(item) for item in items],token)
             tid = int(link.rsplit("=",1)[1])
             con.execute("INSERT INTO imports VALUES(?,?,?,?)",(key,receipt,content_hash,tid))
-        return as_json({"task":tid,"url":f"{APP_ORIGIN}/archive/tasks?task={tid}"},200 if prior else 201)
+        return {"task": tid, "url": f"{APP_ORIGIN}/archive/tasks?task={tid}"}, 200 if prior else 201
     prior = con.execute("SELECT * FROM receipts WHERE token_hash=? AND request_id=?", (key, receipt)).fetchone()
     if prior and prior["digest"] != content_hash:
         raise WebError(409, "이 요청 ID로 다른 파일을 이미 올렸습니다.")
     if prior:
         doc_id, ver_id = prior["document_id"], prior["version_id"]
     else:
-        folder = find(con, "SELECT * FROM folders WHERE id=? AND project_id=?", (number(data.get("folder")), token["project_id"]))
+        folder = find(con, f"SELECT * FROM folders WHERE id=? AND {allowed_projects}",
+                      (number(data.get("folder")), token["project_id"], key))
         raw_file = decode_file(data)
         extras = data.get("attachments", [])
         if not isinstance(extras, list):
@@ -272,8 +369,23 @@ def api(env, con, path, method):
         existing = number(data["document"]) if data.get("document") else None
         doc_id, ver_id = upload(con, folder, *raw_file, attachments, values, token["name"], existing)
         con.execute("INSERT INTO receipts VALUES(?,?,?,?,?)", (key, receipt, content_hash, doc_id, ver_id))
-    return as_json({"document": doc_id, "version": version(con, ver_id)["n"],
-                    "url": f"{APP_ORIGIN}/documents/{doc_id}?version={ver_id}"}, 200 if prior else 201)
+    return {"document": doc_id, "version": version(con, ver_id)["n"],
+            "url": f"{APP_ORIGIN}/documents/{doc_id}?version={ver_id}"}, 200 if prior else 201
+
+
+def create_project(con, name):
+    pid = con.execute("INSERT INTO projects(name) VALUES(?)", (name,)).lastrowid
+    return pid, ensure_folder(con, pid, "")
+
+
+def create_folder(con, pid, path):
+    parts = path.split("/")
+    for end in range(1, len(parts) + 1):
+        if con.execute("""SELECT 1 FROM folders f JOIN trash t ON t.item=f.id AND t.kind='folder'
+                          WHERE f.project_id=? AND f.path=?""",
+                       (pid, "/".join(parts[:end]))).fetchone():
+            raise ValueError("같은 이름의 폴더를 휴지통에서 복원하세요.")
+    return ensure_folder(con, pid, path)
 
 
 def decode_file(item):
@@ -288,7 +400,7 @@ def app_route(env, con):
     if path == "/health" and method == "GET":
         con.execute("SELECT 1 FROM users LIMIT 1")
         return as_json({"status": "ok"})
-    if path.startswith("/api/"):
+    if path.startswith("/api/") or path == "/mcp":
         return api(env, con, path, method)
     if path.startswith("/static/") and path[8:] in STATIC and method == "GET":
         file = ROOT / path[8:]
@@ -380,8 +492,7 @@ def app_route(env, con):
                 name = values.get("name", "").strip()[:120]
                 if not name:
                     raise ValueError("프로젝트 이름을 입력하세요.")
-                pid = con.execute("INSERT INTO projects(name) VALUES(?)", (name,)).lastrowid
-                con.execute("INSERT INTO folders(project_id,path) VALUES(?, '')", (pid,))
+                pid, _ = create_project(con, name)
                 if values.get("settings"):
                     return go(f"/settings?project={pid}")
                 return go(f"/?project={pid}")
@@ -396,9 +507,7 @@ def app_route(env, con):
                 name = safe_name(name)
                 name = f'{parent["path"]}/{name}' if parent["path"] else name
             folder_path = safe_name(name)
-            folder_id = ensure_folder(con, pid, folder_path)
-            if con.execute("SELECT 1 FROM trash WHERE kind='folder' AND item=?", (folder_id,)).fetchone():
-                raise ValueError("같은 이름의 폴더를 휴지통에서 복원하세요.")
+            folder_id = create_folder(con, pid, folder_path)
             if values.get("settings"):
                 return go(f"/settings?project={pid}&folder={folder_id}")
             return go(f"/?project={pid}&folder={folder_id}")
@@ -409,8 +518,9 @@ def app_route(env, con):
             if values.get("revoke"):
                 con.execute("DELETE FROM tokens WHERE name=?", (name,))
                 return go("/settings?tab=tokens")
-            pid = number(values.get("project"))
-            find(con,"SELECT id FROM projects WHERE id=?", (pid,))
+            pid = None if values.get("project") == "create" else number(values.get("project"))
+            if pid is not None:
+                find(con,"SELECT id FROM projects WHERE id=?", (pid,))
             token = secrets.token_urlsafe(36)
             con.execute("INSERT INTO tokens VALUES(?,?,?)", (digest(token),name,pid))
             return response(pages.layout("토큰 발급", f'<article class="document token-result"><h1>토큰 발급</h1><p>이 화면에서 한 번만 표시됩니다. 에이전트의 DOCS_AGENT_TOKEN에 저장하세요.</p><pre class="source">{token}</pre><a href="/settings?tab=tokens">MCP 토큰 목록으로</a></article>', user, csrf, folders=folders))
@@ -504,10 +614,10 @@ def app_route(env, con):
         grants = con.execute("""SELECT g.user_id,g.project_id,u.name user,p.name project FROM grants g
                                JOIN users u ON u.id=g.user_id JOIN projects p ON p.id=g.project_id
                                ORDER BY u.name,p.name""").fetchall()
-        tokens = con.execute("SELECT t.name,p.name project FROM tokens t JOIN projects p ON p.id=t.project_id ORDER BY t.name").fetchall()
+        tokens = con.execute("SELECT t.name,coalesce(p.name,'프로젝트 생성') project FROM tokens t LEFT JOIN projects p ON p.id=t.project_id ORDER BY t.name").fetchall()
         scoped = con.execute("""SELECT g.*,u.name user,p.name project,f.path FROM folder_grants g
             JOIN users u ON g.user_id=u.id JOIN folders f ON g.folder_id=f.id JOIN projects p ON f.project_id=p.id""")
-        return response(pages.settings(user, csrf, projects, readers, grants, tokens, folders, scoped, params))
+        return response(pages.settings(user, csrf, projects, readers, grants, tokens, folders, scoped, params, APP_ORIGIN))
     if path == "/":
         project = find(con, "SELECT * FROM projects WHERE id=?", (number(params["project"]),)) if "project" in params else None
         folder = find(con, "SELECT * FROM folders WHERE id=?", (number(params["folder"]),)) if "folder" in params else None
@@ -561,7 +671,7 @@ def app_route(env, con):
         ver = version(con, int(matched[1]))
         doc = document(con, ver["document_id"])
         document_allowed(con, user, doc)
-        if matched[2] == "original":
+        if matched[2] == "original" or (matched[2] == "source" and ver["entry"].lower().endswith(".pdf")):
             data = find(con, "SELECT original FROM versions WHERE id=?", (ver["id"],))
             return attachment(data["original"], ver["filename"])
         name = params.get("name", "") if matched[2] == "file" else ver["entry"]
@@ -688,6 +798,12 @@ def viewer_route(env, con):
                 raise WebError(403, "로그인한 브라우저에서 문서를 다시 열어주세요.")
     asset = find(con, "SELECT data FROM assets WHERE version_id=? AND name=?", (version_id, name))
     data = asset["data"]
+    if suffix == ".pdf":
+        if not data.startswith(b"%PDF-"):
+            raise WebError(404, "PDF 미리보기를 찾을 수 없습니다.")
+        return response(data, kind="application/pdf", headers=[
+            ("Content-Security-Policy", f"frame-ancestors {APP_ORIGIN}"),
+            ("Content-Disposition", "inline")])
     origin_path = f"{VIEWER_ORIGIN}/view/{scope}.{signature}/"
     csp = ("sandbox allow-scripts; default-src 'none'; "
            f"script-src 'unsafe-inline' {origin_path}; style-src 'unsafe-inline' {origin_path}; "
@@ -712,13 +828,18 @@ def wsgi(env, start_response, viewer=False):
     except (WebError, ValueError, binascii.Error) as error:
         status = error.status if isinstance(error, WebError) else 400
         message = error.message if isinstance(error, WebError) else str(error)
-        if env["PATH_INFO"].startswith("/api/"):
+        if env["PATH_INFO"].startswith("/api/") or env["PATH_INFO"] == "/mcp":
             status, data, headers = as_json({"error": message}, status)
+            if status == 401 and env["PATH_INFO"] == "/mcp":
+                headers.append(("WWW-Authenticate", 'Bearer realm="DevArchive"'))
         else:
             status, data, headers = response(pages.layout("요청 확인",
                 f'<section class="login"><h1>요청 확인</h1><p>{pages.h(message)}</p><a href="/">문서함으로</a></section>'), status)
     except sqlite3.IntegrityError:
-        status, data, headers = response(pages.layout("이름 확인",
+        if env["PATH_INFO"].startswith("/api/"):
+            status, data, headers = as_json({"error": "이미 사용 중인 이름입니다."}, 409)
+        else:
+            status, data, headers = response(pages.layout("이름 확인",
             '<section class="login"><h1>이미 사용 중인 이름입니다</h1><a href="/">문서함으로</a></section>'), 409)
     if not viewer:
         headers.append(("Content-Security-Policy",

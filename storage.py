@@ -5,7 +5,10 @@ import os
 import posixpath
 import re
 import secrets
+import shutil
 import sqlite3
+import subprocess
+import tempfile
 import unicodedata
 import zipfile
 from html.parser import HTMLParser
@@ -13,6 +16,8 @@ from pathlib import Path, PurePosixPath
 
 LIMIT = 24 * 1024 * 1024
 TEXT_TYPES = {".html", ".htm", ".txt", ".md", ".diff", ".patch", ".log", ".csv"}
+OFFICE_TYPES = {".doc", ".docx", ".xls", ".xlsx"}
+PDF_ENTRY = "_preview.pdf"
 SOURCE_TYPES = set(".java .kt .js .jsx .ts .tsx .py .css .sql .xml .jsp .json .yaml .yml .properties .sh .gradle .vue .c .h .cpp .cs .go .rs .html .htm .md .txt .diff .patch .log .csv".split())
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT UNIQUE, password TEXT, admin INTEGER NOT NULL);
@@ -27,6 +32,13 @@ CREATE TABLE IF NOT EXISTS assets(version_id INTEGER REFERENCES versions(id), na
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id), version_id INTEGER REFERENCES versions(id),
     done TEXT, verification TEXT, next TEXT, author TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY, name TEXT UNIQUE, project_id INTEGER REFERENCES projects(id));
+CREATE TABLE IF NOT EXISTS token_projects(
+    token_hash TEXT REFERENCES tokens(hash) ON DELETE CASCADE,
+    project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+    PRIMARY KEY(token_hash,project_id));
+CREATE TABLE IF NOT EXISTS creation_receipts(
+    token_hash TEXT REFERENCES tokens(hash) ON DELETE CASCADE,
+    request_id TEXT, digest TEXT, result TEXT, PRIMARY KEY(token_hash,request_id));
 CREATE TABLE IF NOT EXISTS views(user INTEGER REFERENCES users(id), doc INTEGER REFERENCES documents(id),
     opened TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(user,doc));
 CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id),
@@ -174,19 +186,65 @@ def ensure_folder(con, project_id, path):
     return con.execute("SELECT id FROM folders WHERE project_id=? AND path=?", (project_id, path)).fetchone()["id"]
 
 
+def preview_pdf(suffix, original):
+    if suffix == ".pdf":
+        pdf = original
+    else:
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            source = work / ("original" + suffix)
+            source.write_bytes(original)
+            profile = work / "profile"
+            (profile / "user").mkdir(parents=True)
+            (profile / "user" / "registrymodifications.xcu").write_text(
+                '<oor:items xmlns:oor="http://openoffice.org/2001/registry">'
+                '<item oor:path="/org.openoffice.Office.Common/Security/Scripting">'
+                '<prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item>'
+                '<item oor:path="/org.openoffice.Office.Writer/Content/Update">'
+                '<prop oor:name="Link" oor:op="fuse"><value>0</value></prop></item>'
+                '<item oor:path="/org.openoffice.Office.Calc/Content/Update">'
+                '<prop oor:name="Link" oor:op="fuse"><value>2</value></prop></item>'
+                '</oor:items>', encoding="utf-8")
+            try:
+                executable = shutil.which("soffice") or "soffice"
+                subprocess.run([executable, f"-env:UserInstallation={profile.as_uri()}",
+                                "--headless", "--convert-to", "pdf", "--outdir", directory, str(source)],
+                               check=True, timeout=30, capture_output=True,
+                               env={"PATH": os.environ.get("PATH", os.defpath), "HOME": directory,
+                                    "TMPDIR": directory, "TMP": directory, "TEMP": directory,
+                                    **{key: os.environ[key] for key in
+                                       ("SystemRoot", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
+                                       if key in os.environ}})
+                with (work / "original.pdf").open("rb") as result:
+                    pdf = result.read(LIMIT + 1)
+            except (OSError, subprocess.SubprocessError) as error:
+                raise ValueError("Office 미리보기를 생성할 수 없습니다. LibreOffice와 원본 파일을 확인하세요.") from error
+    if not pdf.startswith(b"%PDF-") or len(pdf) > LIMIT:
+        raise ValueError("유효한 24MB 이하 PDF 미리보기가 필요합니다.")
+    return pdf
+
+
 def unpack(filename, original, attachments=()):
     filename = posixpath.basename(safe_name(filename))
     suffix = PurePosixPath(filename).suffix.lower()
     if len(original) + sum(len(data) for _, data in attachments) > LIMIT:
         raise ValueError("파일 용량은 합계 24MB까지 가능합니다.")
-    if suffix in SOURCE_TYPES - {".html", ".htm"}:
+    if suffix in (SOURCE_TYPES - {".html", ".htm"}) | OFFICE_TYPES | {".pdf"}:
+        entry = filename
         assets = {filename: original}
+        if suffix in OFFICE_TYPES:
+            assets[PDF_ENTRY] = preview_pdf(suffix, original)
+            entry = PDF_ENTRY
+        elif suffix == ".pdf":
+            preview_pdf(suffix, original)
         for name, data in attachments:
             name = posixpath.basename(safe_name(name))
             if PurePosixPath(name).suffix.lower() not in TEXT_TYPES or "attachments/" + name in assets:
                 raise ValueError("첨부 파일 형식 또는 이름을 확인하세요.")
             assets["attachments/" + name] = data
-        return filename, filename, filename, "\\n".join(text(data) for data in assets.values()), assets
+        searchable = (text(data) for name, data in assets.items()
+                      if PurePosixPath(name).suffix.lower() in SOURCE_TYPES)
+        return filename, entry, filename, "\n".join(searchable), assets
     if suffix in {".html", ".htm"}:
         entry = filename
         assets = {entry: original}
@@ -214,7 +272,7 @@ def unpack(filename, original, attachments=()):
         else:
             raise ValueError("ZIP의 시작 문서를 하나의 index.html로 지정하세요.")
     else:
-        raise ValueError("HTML, 소스 파일 또는 ZIP을 선택하세요.")
+        raise ValueError("HTML, PDF, Word, Excel, 소스 파일 또는 ZIP을 선택하세요.")
     for name, data in attachments:
         name = posixpath.basename(safe_name(name))
         if PurePosixPath(name).suffix.lower() not in TEXT_TYPES - {".html", ".htm"}:

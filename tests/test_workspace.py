@@ -241,6 +241,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('data-type="html"',page)
         self.assertIn('aria-pressed="true"',page)
         self.assertIn('href="/archive/editor?version=1"',page)
+        self.assertIn('class="new-window" href="/documents/1?version=1"', page)
         self.assertIn('id="density"',page)
         self.assertIn("Report.html",call("/?q=01",cookie=self.owner)[2].decode())
         result = self.archive_post("/favorite",document=1,remove="1",inline=1)
@@ -260,6 +261,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn('id="drawer"',pane)
         code = call("/documents/2?pane=1",cookie=self.owner)[2].decode()
         self.assertIn("&lt;script&gt;bad()",code)
+        self.assertIn('class="new-window" href="/documents/2?version=2"', code)
         self.assertNotIn("<iframe",code)
         self.assertEqual(call(url+"&version=2",cookie=self.owner)[0],404)
 
@@ -269,6 +271,8 @@ class WorkspaceTests(unittest.TestCase):
         for suffix in ("","&pane=1"):
             page = call("/documents/1?version=1"+suffix,cookie=self.owner)[2].decode()
             self.assertIn('href="/documents/1?version=1" aria-current="true"',page)
+            self.assertEqual(page.count('class="new-window" href="/documents/1?version=1"'), 1)
+            self.assertIn('target="_blank" rel="noopener noreferrer"', page)
             self.assertIn('href="/documents/1?version=2"',page)
             self.assertIn('href="/versions/1/file?name=Old.html"',page)
             self.assertIn('6 B',page)
@@ -756,6 +760,90 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(con.execute("SELECT count(*) FROM versions").fetchone()[0],4)
             self.assertEqual(con.execute("SELECT count(*) FROM task_versions WHERE task=2").fetchone()[0],2)
 
+    def test_mcp_project_creation_and_document_previews(self):
+        from mcp_upload import call_tool
+
+        with database() as con:
+            con.execute("INSERT INTO tokens VALUES(?, 'builder', NULL)", (digest("builder-token"),))
+
+        def request(path, data=None, token="builder-token"):
+            method = "GET" if data is None else "POST"
+            raw = b"" if data is None else json.dumps(data).encode()
+            status, _, response = call(path, method, raw, "application/json", token=token)
+            return status, json.loads(response)
+
+        project_data = {"name": "Release", "request_id": "create-release"}
+        self.assertEqual(request("/api/projects", project_data, "test-only-token")[0], 403)
+        status, project = request("/api/projects", project_data)
+        self.assertEqual(status, 201)
+        self.assertEqual(request("/api/projects", project_data), (200, project))
+        self.assertEqual(request("/api/projects", {**project_data, "name": "Other"})[0], 409)
+        self.assertEqual(request("/api/folders", {"project": 1, "path": "Private", "request_id": "denied-folder"})[0], 404)
+
+        def mcp_request(path, data=None):
+            status, result = request(path, data)
+            self.assertIn(status, {200, 201}, result)
+            return result
+
+        with patch("mcp_upload.request", side_effect=mcp_request):
+            folder = call_tool("create_folder", {"project": project["project"], "path": "Release/Guide"})["folder"]
+            folders = call_tool("list_folders", {})
+            self.assertEqual({row["project_id"] for row in folders}, {project["project"]})
+            self.assertIn("viewport", call_tool("get_authoring_guide", {})["guide"])
+            html = call_tool("create_text_document", {"folder": folder, "filename": "guide.html",
+                                                    "content": "<h1>Release guide</h1>"})
+            self.assertEqual(call(html["url"], cookie=self.owner)[0], 200)
+
+        reader, _ = self.login("reader")
+        pdf = b"%PDF-1.4\n%%EOF\n"
+        for index, (filename, content) in enumerate((("guide.pdf", pdf), ("guide.docx", b"word"),
+                                                     ("guide.xlsx", b"excel"))):
+            def convert(command, **kwargs):
+                (Path(command[-2]) / "original.pdf").write_bytes(pdf)
+
+            with patch("storage.subprocess.run", side_effect=convert):
+                status, document = request("/api/upload", {"folder": folder, "filename": filename,
+                    "base64": base64.b64encode(content).decode(), "request_id": f"preview-test-{index}"})
+            self.assertEqual(status, 201, document)
+            status, _, page = call(document["url"], cookie=self.owner)
+            self.assertEqual(status, 200)
+            link = re.search(rb'src="([^"]+/view/[^"]+\.pdf)"', page)[1].decode()
+            status, headers, payload = call(link, viewer=True, cookie=self.owner)
+            self.assertEqual((status, headers["Content-Type"], payload), (200, "application/pdf", pdf))
+            self.assertEqual(call(document["url"], cookie=reader)[0], 404)
+            ver_id = document["url"].rsplit("=", 1)[1]
+            self.assertEqual(call(f"/versions/{ver_id}/original", cookie=self.owner)[2], content)
+
+    def test_remote_mcp_uses_token_scope_and_inline_content(self):
+        def rpc(method, params, token="test-only-token"):
+            request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+            return call("/mcp", "POST", json.dumps(request).encode(), "application/json", token=token)
+
+        def tool(tool_name, **arguments):
+            status, _, body = rpc("tools/call", {"name": tool_name, "arguments": arguments})
+            self.assertEqual(status, 200)
+            return json.loads(body)["result"]
+
+        self.assertEqual(rpc("initialize", {}, token="")[0], 401)
+        self.assertEqual(call("/mcp", token="test-only-token")[0], 405)
+        self.assertIn(b"/mcp", call("/settings?tab=tokens", cookie=self.owner)[2])
+        self.assertTrue(tool("create_project", name="blocked")["isError"])
+        self.assertTrue(tool("create_folder", project=2, path="blocked")["isError"])
+        self.assertTrue(tool("upload_document", folder=2, file="storage.py")["isError"])
+        self.assertTrue(tool("upload_source_folder", folder=2, directory=".")["isError"])
+        result = tool("create_text_document", folder=2, filename="guide.md", content="Remote guide")
+        doc = json.loads(result["content"][0]["text"])
+        self.assertIn(b"Remote guide", call(doc["url"], cookie=self.owner)[2])
+        sources = [{"filename": "src/main.py", "content": "print(1)"}]
+        invalid = sources + [{"filename": "../invalid.py", "content": "print(2)"}]
+        self.assertTrue(tool("upload_source_folder", folder=2, sources=invalid)["isError"])
+        with database() as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM tasks").fetchone()[0], 0)
+        task = tool("upload_source_folder", folder=2, sources=sources, request_id="remote-sources")
+        self.assertEqual(task, tool("upload_source_folder", folder=2, sources=sources, request_id="remote-sources"))
+        url = json.loads(task["content"][0]["text"])["url"]
+        self.assertIn(b"main.py", call(url, cookie=self.owner)[2])
+
     def test_mcp_stdio_handshake(self):
         messages = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
@@ -766,4 +854,5 @@ class WorkspaceTests(unittest.TestCase):
                               text=True, capture_output=True, check=True)
         handshake, tools = list(map(json.loads, proc.stdout.splitlines()))
         self.assertEqual(handshake["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual({tool["name"] for tool in tools["result"]["tools"]}, {"list_folders","upload_document","add_document_version","upload_source_folder"})
+        self.assertEqual({tool["name"] for tool in tools["result"]["tools"]}, {"list_folders","upload_document","add_document_version","upload_source_folder",
+                          "get_authoring_guide","create_project","create_folder","create_text_document"})

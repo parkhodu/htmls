@@ -13,6 +13,8 @@ services:
     volumes:
       - workspace:/data
       - ./backups:/backups
+    tmpfs:
+      - /tmp:size=256m,mode=1777
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

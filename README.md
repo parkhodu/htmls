@@ -98,9 +98,32 @@ python manage.py token local-codex "예제 프로젝트"
 python manage.py token local-codex --revoke
 ```
 
-토큰 발급 시 출력되는 값은 사용자 환경 변수 `DOCS_AGENT_TOKEN` 또는 MCP 클라이언트의 비밀 저장 기능에 넣습니다. 에이전트는 토큰에 지정된 프로젝트 하나에서만 폴더를 조회하고 문서를 등록할 수 있습니다. 여러 프로젝트를 쓰면 연결마다 프로젝트 토큰을 지정합니다.
+토큰 발급 시 출력되는 값은 사용자 환경 변수 `DOCS_AGENT_TOKEN` 또는 MCP 클라이언트의 비밀 저장 기능에 넣습니다. 프로젝트용 토큰은 지정한 프로젝트에서 폴더 조회·생성과 문서 등록에 사용할 수 있습니다.
+새 프로젝트까지 만들려면 관리자가 **프로젝트 및 권한 → MCP 토큰 → 토큰 발급**에서 **프로젝트 생성 및 생성한 프로젝트에 등록**을 선택합니다. 이 토큰은 직접 만든 프로젝트에만 접근합니다. 다른 기기에서 반환 링크를 열 때는 DevArchive 계정으로 로그인해야 하며, 열람자에게는 관리자가 프로젝트 또는 폴더 열람 권한을 부여합니다.
 
-Codex에서 사용할 수 있는 로컬 MCP 설정 예입니다. `DOCS_UPLOAD_ROOTS`에는 에이전트가 읽을 수 있는 작업 폴더를 지정합니다. Windows에서 여러 폴더는 세미콜론으로 연결합니다.
+에이전트에게 “DevArchive 작성 지침에 따라 작업 가이드를 만들고, 프로젝트와 폴더를 생성해 소스와 함께 등록한 뒤 링크를 알려줘”라고 요청할 수 있습니다. MCP 도구는 다음 순서로 호출합니다.
+
+1. `get_authoring_guide`로 형식별 작성 지침을 읽습니다.
+2. `list_folders`로 기존 대상을 찾거나 `create_project`와 `create_folder`로 대상을 만들고 반환된 ID를 사용합니다.
+3. HTML·Markdown·텍스트·CSV 원문은 `create_text_document`, 로컬 문서는 `upload_document`, 소스 폴더는 `upload_source_folder`로 등록합니다. 동일 요청 재시도 시 같은 `request_id`와 입력을 전달하세요.
+
+PDF는 브라우저에서 열립니다. Word(`.doc`, `.docx`)와 Excel(`.xls`, `.xlsx`)은 업로드할 때 서버의 LibreOffice로 PDF를 생성하며 원본도 보관합니다. Excel 미리보기는 인쇄 영역과 페이지 설정을 따릅니다. Docker 이미지에 LibreOffice가 포함됩니다. Python으로 직접 서버를 실행한다면 `soffice`를 PATH에 추가하세요.
+
+### 다른 PC에서 웹으로 연결하기
+
+DevArchive 서버를 업데이트한 뒤 **프로젝트 및 권한 → MCP 토큰 → 다른 PC에서 원격 MCP 연결하기**에서 주소를 복사합니다. MCP 클라이언트에서 Streamable HTTP를 선택하고 해당 주소와 Bearer 토큰을 등록합니다. Codex CLI에서는 토큰을 사용자 환경 변수 `DOCS_AGENT_TOKEN`에 저장한 뒤 새 터미널에서 아래 예시의 주소를 바꿔 실행합니다.
+
+```sh
+codex mcp add devarchive --url "https://nas.example.net:18443/mcp" --bearer-token-env-var DOCS_AGENT_TOKEN
+```
+
+새 세션에서 “DevArchive 작성 지침과 접근 가능한 폴더를 조회해 줘”로 확인합니다. 프로젝트 생성용 토큰은 첫 프로젝트를 만들기 전까지 빈 목록을 반환합니다.
+
+원격 MCP에서 에이전트는 HTML·Markdown 등의 원문을 직접 전달합니다. 소스 폴더는 `sources`에 상대 경로(`filename`)와 원문(`content`)을 담습니다. PDF·Office·ZIP 등은 `filename`과 `base64`로 보냅니다. 대용량 파일은 클라이언트의 도구 입력 한도에 따라 아래 로컬 방식으로 전송할 수 있습니다.
+
+### PC의 파일 경로로 연결하기
+
+Python이 설치된 PC에 `mcp_upload.py`와 `storage.py`를 같은 디렉터리에 둡니다. Codex에서 사용할 수 있는 로컬 MCP 설정 예입니다. `DOCS_UPLOAD_ROOTS`에는 에이전트가 읽을 수 있는 작업 폴더를 지정합니다. Windows에서 여러 폴더는 세미콜론으로 연결합니다.
 
 ```toml
 [mcp_servers.nas_docs]
