@@ -42,6 +42,11 @@ def upload_button():
     return f'<button class="primary add" data-dialog="uploads" aria-label="업로드">{icon("upload")}업로드</button>'
 
 
+def android_download():
+    return (f'<a class="android-download" href="/android/DevArchive.apk" download>'
+            f'{icon("download")}Android 앱 다운로드</a>')
+
+
 def layout(title, content, user=None, csrf="", query="", *, folders=(), active=None, doc=None, reader=False, library=False, last_folder=None, editor_header=""):
     header = """<a class="brand" href="/"><svg width="24" height="24" viewBox="0 0 24 25" aria-hidden="true">
       <path fill="#204fc7" d="M1 6 12 0 23 6 12 12Z"/><path fill="#477bea" d="M1 10 12 16 23 10V13.5L12 19.5 1 13.5Z"/>
@@ -66,7 +71,7 @@ def layout(title, content, user=None, csrf="", query="", *, folders=(), active=N
         sidebar = f"""<aside id="drawer" aria-label="문서 탐색" data-user="{user['id']}">
           <button class="icon close-menu" aria-label="메뉴 닫기">×</button>
           <nav aria-label="문서함">{nav}<h2>프로젝트</h2>{tree(folders, active)}</nav>
-          <div class="admin-links">{admin}
+          <div class="admin-links">{admin}{android_download()}
           <form class="logout" action="/logout" method="post">{hidden("csrf",csrf)}<button>로그아웃</button></form></div>
           </aside><div id="shade" hidden></div>"""
         search = f'<input type="search" name="q" value="{h(query)}" placeholder="문서명, 프로젝트, 본문, DIFF 검색" aria-label="통합검색" required>'
@@ -116,7 +121,7 @@ def login(error=""):
       <form class="stack" action="/login" method="post">
       <label>계정 <input name="username" required autocomplete="username"></label>
       <label>비밀번호 <input name="password" type="password" required autocomplete="current-password"></label>
-      <button class="primary">로그인</button></form></section>""")
+      <button class="primary">로그인</button></form>{android_download()}</section>""")
 
 
 def note_fields():
@@ -377,7 +382,7 @@ def document(user, csrf, doc, version, versions, files, preview, viewer_origin, 
       """
     pdf = version["entry"].lower().endswith(".pdf")
     if pdf:
-        source = (f'<iframe class="preview" title="{h(doc["title"])} PDF 미리보기" '
+        source = (f'<iframe class="preview" data-pdf="/versions/{vid}/file?{urlencode({"name": version["entry"]})}" title="{h(doc["title"])} PDF 미리보기" '
                   f'src="{h(preview)}" referrerpolicy="no-referrer"></iframe>'
                   f'<a href="{h(preview)}" target="_blank" rel="noopener noreferrer">PDF 미리보기 새 탭에서 열기</a>')
     body = source or f"""<div class="rendered" data-doc="{did}">{"" if pane else controls}

@@ -402,6 +402,10 @@ def app_route(env, con):
         return as_json({"status": "ok"})
     if path.startswith("/api/") or path == "/mcp":
         return api(env, con, path, method)
+    if path == "/android/DevArchive.apk" and method in {"GET", "HEAD"}:
+        return response((ROOT / "android/DevArchive.apk").read_bytes(),
+                        kind="application/vnd.android.package-archive",
+                        headers=[("Content-Disposition", 'attachment; filename="DevArchive.apk"')])
     if path.startswith("/static/") and path[8:] in STATIC and method == "GET":
         file = ROOT / path[8:]
         kind = "text/css" if file.suffix == ".css" else "text/javascript"
@@ -850,4 +854,4 @@ def wsgi(env, start_response, viewer=False):
                     ("Referrer-Policy", "no-referrer" if viewer else "same-origin"),
                     ("Cache-Control", "no-store"), ("Content-Length", str(len(data)))])
     start_response(f"{status} {HTTPStatus(status).phrase}", headers)
-    return [data]
+    return [b"" if env["REQUEST_METHOD"] == "HEAD" else data]

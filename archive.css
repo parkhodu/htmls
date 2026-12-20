@@ -413,6 +413,11 @@ a.version-row { font-size:12px; color:#526174; }
 }
 .login { margin:clamp(16px,8vh,72px) auto; padding:18px; font-size:14px; overflow-wrap:anywhere; }
 .login .primary { justify-self:stretch; justify-content:center; }
+.login .android-download {
+  display:flex; justify-content:center; align-items:center; gap:7px; margin-top:16px;
+  border-top:1px solid var(--color-rule); padding-top:14px; color:#204fc7; text-decoration:none;
+}
+.login .android-download:hover { text-decoration:underline; }
 .login :is(button,input) { width:100%; min-height:40px; }
 .login p { margin:10px 0; }
 .login h1,.task-list .list-head h1,:is(.token-result,.trash-list,.review-page) h1 { font-size:clamp(17px,3vw,20px); margin:6px 0; }

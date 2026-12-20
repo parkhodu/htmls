@@ -12,6 +12,10 @@ function localDates(root) {
   }
 }
 localDates(document);
+const androidApp = navigator.userAgent.includes(" DevArchiveAndroid/");
+if (androidApp) {
+  for (const link of document.querySelectorAll(".android-download")) link.remove();
+}
 
 const byId = id => document.getElementById(id);
 const drawer = byId("drawer");
@@ -389,6 +393,16 @@ document.addEventListener("click", event => {
 });
 
 function documentTabs(root) {
+  const pdf = root.querySelector("iframe[data-pdf]");
+  if (androidApp && pdf) {
+    const link = pdf.nextElementSibling;
+    link.href = pdf.dataset.pdf;
+    link.removeAttribute("target");
+    link.download = "";
+    link.textContent = "PDF 미리보기 다운로드";
+    link.className = "asset-row";
+    pdf.remove();
+  }
   const rendered = root.querySelector(".rendered");
   if (rendered) {
     const frame = rendered.querySelector("iframe");

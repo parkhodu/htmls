@@ -8,6 +8,7 @@ WORKDIR /app
 COPY --from=editor /editor/node_modules/monaco-editor/min/vs ./vs
 COPY workbench.py archive.py archive.css editor.js ./
 COPY app.py storage.py pages.py manage.py mcp_upload.py app.css app.js base.css tokens.css ./
+COPY android/DevArchive.apk ./android/
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 DOCS_BIND=0.0.0.0 DOCS_DATA=/data
 RUN mkdir /data && chown 10001:10001 /data
 USER 10001:10001

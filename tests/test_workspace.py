@@ -73,6 +73,19 @@ class WorkspaceTests(unittest.TestCase):
         body, kind = upload_body(filename, payload, self.csrf, 2, **fields)
         return call("/upload", "POST", body, kind, self.owner)
 
+    def test_android_app_download(self):
+        url = "/android/DevArchive.apk"
+        for page in (call("/login")[2], call("/", cookie=self.owner)[2]):
+            self.assertIn(f'href="{url}" download'.encode(), page)
+        status, headers, apk = call(url)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "application/vnd.android.package-archive")
+        self.assertIn("attachment", headers["Content-Disposition"])
+        with zipfile.ZipFile(io.BytesIO(apk)) as package:
+            self.assertTrue({"AndroidManifest.xml", "classes.dex"} <= set(package.namelist()))
+        status, headers, body = call(url, "HEAD")
+        self.assertEqual((status, headers["Content-Length"], body), (200, str(len(apk)), b""))
+
     def test_browser_upload_search_viewer_version_and_resume(self):
         html = "<title>배치 수정 작업순서</title><p>DB 마이그레이션</p><script>document.title='dynamic'</script>".encode()
         status, headers, _ = self.browser_upload("work.html", html, done="변경 완료", next="재배포")
