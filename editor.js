@@ -1,4 +1,5 @@
-let modifiedEditor;
+let modifiedEditor, originalModel, diffEditor;
+let loadingEditor = false;
 const source = document.querySelector("#source");
 const live = document.querySelector("#live");
 if (live) {
@@ -26,6 +27,7 @@ const panes = {편집:editorForm, 비교:comparison, 미리보기:live, OCR:phot
 let tab = "편집";
 function selectPane(name) {
   tab = name;
+  history.replaceState({...history.state,editTab:name},"");
   tabs.hidden = !narrow.matches;
   editorForm.closest("article").classList.toggle("compact",narrow.matches);
   for (const [label,pane] of Object.entries(panes)) {
@@ -35,8 +37,9 @@ function selectPane(name) {
   }
   for (const button of tabs.children) button.setAttribute("aria-pressed",button.textContent === name);
   compareForm.hidden = narrow.matches && name !== "비교";
-  if (narrow.matches) comparison.prepend(baseline.parentElement);
-  else byId("fallback").prepend(baseline.parentElement);
+  const container = narrow.matches ? comparison : byId("fallback");
+  if (baseline.parentElement.parentElement !== container) container.prepend(baseline.parentElement);
+  layoutEditor();
 }
 for (const [name,pane] of Object.entries(panes)) {
   if (!pane) continue;
@@ -45,12 +48,20 @@ for (const [name,pane] of Object.entries(panes)) {
   button.onclick = () => selectPane(name);
   tabs.append(button);
 }
-selectPane(new URLSearchParams(location.search).has("base") && narrow.matches ? "비교" : tab);
-narrow.addEventListener("change",() => selectPane(tab));
 const originalSource = source.value;
-let saved = false;
+let saving = false;
+let leaving = false;
+const dirty = () => !source.readOnly && source.value !== originalSource;
+window.editorBack = discard => {
+  if (saving) return "handled";
+  if (dirty() && !discard) return "dirty";
+  leaving = true;
+  return "leave";
+};
+window.addEventListener("pageshow", () => { leaving = false; });
+window.addEventListener("popstate", () => { leaving = false; });
 window.addEventListener("beforeunload",event => {
-  if (!saved && source.value !== originalSource) {
+  if (!leaving && (saving || dirty())) {
     event.preventDefault();
     event.returnValue = true;
   }
@@ -61,64 +72,97 @@ compareForm.onsubmit = async event => {
   const params = new URLSearchParams(new FormData(compareForm));
   try {
     const res = await fetch("/archive/editor?" + params);
-    if (!res.ok || res.redirected) throw Error();
+    if (!res.ok || res.redirected) throw Error(await errorText(res));
     const page = new DOMParser().parseFromString(await res.text(),"text/html");
     baseline.value = page.querySelector("#base").value;
     comparison.replaceChildren(...page.querySelector("#comparison").childNodes);
     selectPane("비교");
     originalModel?.setValue(baseline.value);
-    history.replaceState(null,"","?" + params);
+    history.replaceState(history.state,"","?" + params);
   } catch { statusLine.value = "기준 버전을 불러올 수 없습니다."; }
 };
 editorForm.onsubmit = async event => {
   event.preventDefault();
-  if (event.submitter?.name === "restore" && source.value !== originalSource && !confirm("편집 내용을 버리고 이 버전으로 복원할까요?")) return;
-  const data = new FormData(editorForm,event.submitter);
+  if (saving) return;
+  if (event.submitter?.name === "restore" && dirty() && !confirm("편집 내용을 버리고 이 버전으로 복원할까요?")) return;
+  const data = new FormData(editorForm);
+  if (event.submitter?.name === "restore") data.set("restore","1");
+  saving = true;
   byId("save-options")?.close();
   const article = editorForm.closest("article");
   const saveButton = document.querySelector('[data-dialog="save-options"]');
   saveButton.disabled = true;
   article.inert = true;
   try {
-    const res = await fetch(editorForm.action,{method:"POST",body:data});
-    if (!res.ok || !res.redirected || !new URL(res.url).pathname.startsWith("/documents/")) throw Error(await errorText(res));
-    saved = true;
-    location.assign(res.url);
+    const res = await fetch(editorForm.action,{method:"POST",body:data,headers:{Accept:"application/json"}});
+    if (!res.ok || res.redirected) throw Error(await errorText(res));
+    const {saved} = await res.json();
+    if (!/^\/documents\/\d+$/.test(saved)) throw Error("저장 결과를 확인하세요.");
+    leaving = true;
+    location.replace(saved);
   } catch (error) {
+    leaving = saving = false;
     statusLine.value = error.message + " 편집 내용은 이 화면에 유지됩니다.";
     statusLine.scrollIntoView({block:"center"});
     article.inert = false;
     saveButton.disabled = false;
   }
 };
-let originalModel;
-if (!narrow.matches) {
+function layoutEditor() {
+  const compact = narrow.matches;
+  const useMonaco = !!modifiedEditor && !compact;
+  const host = byId("monaco");
+  if (modifiedEditor && useMonaco === host.hidden) {
+    if (compact) {
+      const position = modifiedEditor.getPosition();
+      const offset = modifiedEditor.getModel().getOffsetAt(position);
+      const scroll = modifiedEditor.getScrollTop();
+      byId("fallback").hidden = false;
+      source.setSelectionRange(offset,offset);
+      source.scrollTop = scroll;
+    } else {
+      host.hidden = false;
+      diffEditor.layout();
+      modifiedEditor.setPosition(modifiedEditor.getModel().getPositionAt(source.selectionStart));
+      modifiedEditor.setScrollTop(source.scrollTop);
+    }
+  }
+  host.hidden = !useMonaco;
+  byId("fallback").hidden = useMonaco;
+  if (useMonaco) requestAnimationFrame(()=>diffEditor.layout());
+  if (compact || loadingEditor || diffEditor) return;
+  loadingEditor = true;
   const loader = document.createElement("script");
   loader.src = "/static/vs/loader.js";
   loader.onload = () => {
-    window.require.config({paths:{vs:"/static/vs"}});
+    window.require.config({paths:{vs:location.origin+"/static/vs"}});
     window.require(["vs/editor/editor.main"], () => {
-      const host = document.querySelector("#monaco");
-      host.hidden = false;
-      const editor = monaco.editor.createDiffEditor(host, {
+      diffEditor = monaco.editor.createDiffEditor(host, {
         automaticLayout:true, readOnly:source.readOnly, originalEditable:false,
         renderSideBySide:true, minimap:{enabled:false}, theme:"vs"
       });
       const model = monaco.editor.createModel(source.value, language);
-      modifiedEditor = editor.getModifiedEditor();
+      modifiedEditor = diffEditor.getModifiedEditor();
       originalModel = monaco.editor.createModel(baseline.value,language);
-      editor.setModel({original:originalModel, modified:model});
-      if (narrow.matches) editor.updateOptions({renderSideBySide:false});
-      narrow.addEventListener("change",() => editor.updateOptions({renderSideBySide:!narrow.matches}));
+      diffEditor.setModel({original:originalModel, modified:model});
+      source.addEventListener("input", () => {
+        if (narrow.matches && model.getValue() !== source.value) model.setValue(source.value);
+      });
       model.onDidChangeContent(() => {
+        if (source.value === model.getValue()) return;
         source.value = model.getValue();
         source.dispatchEvent(new Event("input"));
       });
-      document.querySelector("#fallback").hidden = true;
+      layoutEditor();
     });
   };
   document.head.appendChild(loader);
 }
+
+const restoredTab = history.state?.editTab;
+selectPane(Object.keys(panes).includes(restoredTab) && panes[restoredTab] ? restoredTab :
+  new URLSearchParams(location.search).has("base") ? "비교" : tab);
+narrow.addEventListener("change",()=>selectPane(tab));
 
 const photo = document.querySelector("#photo-form");
 if (photo) {
@@ -172,7 +216,7 @@ if (photo) {
   document.querySelector("#insert-text").onclick = () => {
     if (!transcript.value) return;
     selectPane("편집");
-    if (modifiedEditor) {
+    if (modifiedEditor && !narrow.matches) {
       modifiedEditor.executeEdits("ocr", [{range:modifiedEditor.getSelection(),text:transcript.value}]);
       modifiedEditor.focus();
     } else {

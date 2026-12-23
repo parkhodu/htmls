@@ -1,0 +1,236 @@
+const {chromium} = require("playwright-core");
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const fs = require("node:fs");
+const url = process.env.TEST_URL;
+assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(url));
+const vs = path.resolve(process.env.MONACO_VS || "vs");
+assert(fs.existsSync(path.join(vs,"loader.js")), "Set MONACO_VS to monaco-editor/min/vs");
+
+async function exercise(browser, touch) {
+  const p = await browser.newPage({hasTouch:touch,userAgent:"Chrome DevArchiveAndroid/1",
+    viewport:{width:380,height:760}});
+  p.setDefaultTimeout(5000);
+  const errors = [];
+  p.on("pageerror",e=>errors.push(e.name));
+  await p.route("**/*",route=>{
+    const request = new URL(route.request().url());
+    if (request.hostname !== "127.0.0.1") return route.abort();
+    if (!request.pathname.startsWith("/static/vs/")) return route.continue();
+    const file = path.resolve(vs,request.pathname.slice(11));
+    assert(file.startsWith(vs+path.sep));
+    return route.fulfill({path:file});
+  });
+  const resize = (width,height=690)=>p.setViewportSize({width,height});
+  const back = ()=>p.evaluate(()=>window.archiveBack());
+  const show = selector=>p.locator(selector).waitFor({state:"visible"});
+  const click = selector=>p.locator(selector).click();
+  const onscreen = async selector=>{
+    const rect = await p.locator(selector).boundingBox();
+    assert(rect && rect.y>=0 && rect.y+rect.height<=p.viewportSize().height+1,selector);
+  };
+  await p.goto(url+"/login");
+  await p.fill(".login [name=username]","owner");
+  await p.fill(".login [name=password]","test-only-password");
+  await resize(380,330);
+  await onscreen(".login button");
+  await click(".login button");
+  await show("#documents");
+  await click("#menu");
+  assert.equal(await back(),"handled");
+  await click(".search-toggle");
+  await onscreen("#search input");
+  assert.equal(await back(),"handled");
+  await resize(1240);
+  await click("#split-view");
+  await show("#close-pane");
+  await click('#pane [data-tab=details]');
+  const prior = await p.evaluate(()=>history.length);
+  for (const w of [1000,1001,820,1280,380]) {
+    await resize(w);
+    await show('#pane [data-panel=details]');
+    assert.equal(await p.evaluate(()=>history.length),prior);
+  }
+  assert.equal(await back(),"handled");
+  await p.waitForSelector("#pane",{state:"hidden"});
+  await p.goForward();
+  await show('#pane [data-panel=details]');
+  await click("#close-pane");
+  await p.waitForSelector("#pane",{state:"hidden"});
+  await click('.name a[href="/documents/1"]');
+  await show(".reading-page");
+  assert(await p.locator("iframe.preview").getAttribute("sandbox")==="allow-scripts");
+  await click('[data-tab=versions]');
+  for(const w of [900,1280,380]) {
+    await resize(w);
+    await show('[data-panel=versions]');
+  }
+  await click("#expand");
+  assert.equal(await back(),"handled");
+  await p.goto(url+"/archive/editor?version=1");
+  await show("#source");
+  await click("#edit-tabs button:nth-child(3)");
+  await show("#live iframe");
+  assert.equal(await p.locator("#live iframe").getAttribute("sandbox"),"allow-scripts");
+  await click("#edit-tabs button:first-child");
+  const edits = "line\n".repeat(90);
+  await p.fill("#source",edits);
+  await p.locator("#source").evaluate(t=>t.scrollTop=120);
+  await resize(820,340);
+  await onscreen('[data-dialog=save-options]');
+  assert.equal(await p.locator("#source").evaluate(t=>t.scrollTop),120);
+  await click("#edit-tabs button:nth-child(2)");
+  await resize(1250);
+  if (!touch) {
+    await show("#monaco .modified-in-monaco-diff-editor");
+    await p.evaluate(()=>modifiedEditor.setValue(modifiedEditor.getValue()+"x"));
+  } else await show("#comparison");
+  await resize(380);
+  await show("#comparison");
+  await click("#edit-tabs button:first-child");
+  const draft = edits+(touch?"":"x");
+  assert.equal((await p.inputValue("#source"))===draft,true);
+  await p.fill("#source",draft+"y");
+  await resize(1200);
+  if (!touch) {
+    await show("#monaco");
+    assert(await p.evaluate(value=>modifiedEditor.getValue()===value,draft+"y"));
+  }
+  await resize(380,320);
+  assert.equal(await back(),"dirty");
+  await click('[data-dialog=save-options]');
+  await onscreen("#save-options button.primary");
+  assert.equal(await back(),"handled");
+  await click('[data-dialog=save-options]');
+  p.once("dialog",d=>d.dismiss());
+  await click("#save-options [name=restore]");
+  await click("#save-options [data-close]");
+  const save = async()=>{
+    await click('[data-dialog=save-options]');
+    await click("#save-options button.primary");
+  };
+  await p.route("**/archive/save",r=>r.abort(),{times:1});
+  await save();
+  await show("#edit-status:not(:empty)");
+  assert.equal(await back(),"dirty");
+  assert(await p.evaluate(()=>!window.dispatchEvent(new Event("beforeunload",{cancelable:true}))));
+  await p.context().clearCookies();
+  await save();
+  await show("#reauth");
+  assert.equal((await p.inputValue("#source"))===draft+"y",true);
+  await p.fill("#reauth [name=password]","test-only-password");
+  await click("#reauth .primary");
+  await p.waitForSelector("#reauth",{state:"hidden"});
+  await save();
+  await show(".reading-page");
+  await click('[data-tab="source"]');
+  await p.waitForFunction(()=>!document.querySelector('[data-panel="source"]').dataset.src);
+  assert(await p.evaluate(value=>document.querySelector('[data-panel="source"]').textContent===value,draft+"y"));
+  assert.equal(await back(),"leave");
+  await p.goto(url+"/documents/2");
+  const download = async (selector,name,signature)=>{
+    const [file] = await Promise.all([p.waitForEvent("download"), click(selector)]);
+    assert.equal(file.suggestedFilename(),name);
+    assert.equal(await file.failure(),null);
+    assert(fs.readFileSync(await file.path()).toString().startsWith(signature));
+  };
+  await download('[data-panel=body] a[download]',"sample.pdf","%PDF-");
+  await p.goto(url+"/documents/3");
+  await download('[data-panel=body] a[download]',"_preview.pdf","%PDF-");
+  await click('[data-dialog=tools]');
+  await download('#tools a.original',"sheet.xlsx","sheet");
+  await click('#tools button[data-version]');
+  assert(await p.locator('#mode option[value=folder]').evaluate(option=>option.disabled && option.matches(":disabled")));
+  const file = (name,content)=>({name,mimeType:"application/octet-stream",buffer:Buffer.from(content)});
+  const pick = files=>p.setInputFiles('#single input',files);
+  const submit = ()=>click('#upload > button');
+  const [chooser] = await Promise.all([p.waitForEvent("filechooser"),click("#single input")]);
+  assert.equal(await p.evaluate(()=>window.archivePick()),true);
+  assert.equal(await p.evaluate(()=>window.archivePick()),false);
+  await chooser.setFiles([]);
+  assert(await p.locator('#upload > button').isDisabled());
+  await pick(file("sheet.xlsx",touch ? "sheet updated false" : "sheet"));
+  await submit();
+  await show("#review");
+  assert(await p.locator('#upload > button').isDisabled());
+  await pick(file("sheet.xlsx","sheet updated "+touch));
+  await submit();
+  await show("#review");
+  await p.route("**/upload",r=>r.abort(),{times:1});
+  await submit();
+  await p.waitForSelector("#review",{state:"hidden"});
+  assert.equal(await p.locator('#single input').evaluate(t=>t.files.length),1);
+  await submit();
+  await show("#review");
+  await submit();
+  await p.waitForSelector("#uploads",{state:"hidden"});
+  await p.goto(url+"/?project=1");
+  await click('.library [data-dialog=uploads]');
+  await pick([file("first.html","first"+touch),file("second.pdf","%PDF-1.4")]);
+  await p.context().clearCookies();
+  await submit();
+  await show("#reauth");
+  await p.fill("#reauth [name=password]","test-only-password");
+  await click("#reauth .primary");
+  await p.waitForSelector("#reauth",{state:"hidden"});
+  assert.equal(await p.locator('#single input').evaluate(t=>t.files.length),2);
+  await submit();
+  await show("#review");
+  assert.equal(await p.locator("#review label").count(),2);
+  await pick(file("first.html","first"+touch));
+  await p.setInputFiles('#extras [name=attachments]',file('note.txt','notes'));
+  await submit();
+  await show("#review");
+  await resize(380,310);
+  await onscreen("#upload > button");
+  await submit();
+  await p.waitForSelector("#uploads",{state:"hidden"});
+  await show(".reading-page");
+  await click("[data-tab=details]");
+  await show('a[href*="note.txt"]');
+  await resize(1240);
+  await p.goto(url+"/?project=1");
+  await click('.library .more button >> nth=0');
+  await click('#row-actions a.new-window');
+  await show(".reading-page");
+  assert.equal(p.context().pages().length,1);
+  assert(new URL(p.url()).searchParams.has("version"));
+  await p.goto(url+"/archive/editor?version=1");
+  await resize(380);
+  await show("#source");
+  await p.fill("#source","draft");
+  assert.equal(await back(),"dirty");
+  assert(await p.evaluate(()=>!window.dispatchEvent(new Event("beforeunload",{cancelable:true}))));
+  assert.equal(await p.evaluate(()=>window.archiveBack(true)),"leave");
+  assert(await p.evaluate(()=>window.dispatchEvent(new Event("beforeunload",{cancelable:true}))));
+  await p.goto(url+"/");
+  await click("#menu");
+  await click(".logout button");
+  await show(".login");
+  await resize(380,700);
+
+  assert.deepEqual(errors,[]);
+  await p.context().close();
+}
+(async()=>{
+  const browser = await chromium.launch({channel:"chrome",headless:true});
+  try {
+    for (const touch of [false,true]) {
+      await exercise(browser,touch);
+      console.log(touch?"coarse OK":"fine OK");
+    }
+    const pc = await browser.newPage({viewport:{width:1400,height:800}});
+    await pc.goto(url+"/login");
+    await pc.fill(".login [name=username]","owner");
+    await pc.fill(".login [name=password]","test-only-password");
+    await pc.click(".login button");
+    await pc.goto(url+"/documents/1?version=1");
+    const [popup] = await Promise.all([pc.context().waitForEvent("page",{timeout:5000}),pc.click(".doc-tabs a.new-window")]);
+    await popup.waitForURL(url+"/documents/1?version=1",{timeout:5000});
+    assert(await popup.evaluate(()=>window.opener===null));
+    console.log("desktop popup OK");
+  } finally { await browser.close(); }
+})().catch(e=>{
+  console.error(e.name, e.stack.split("\n").filter(line=>line.includes("fold_browser.cjs:")).join("\n"));
+  process.exitCode=1;
+});

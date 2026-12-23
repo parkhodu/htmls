@@ -41,6 +41,10 @@ def serve():
         print(f"문서함 {APP_ORIGIN} / 뷰어 {VIEWER_ORIGIN}", flush=True)
         thread = threading.Thread(target=viewer.serve_forever, daemon=True)
         thread.start()
+        import trending
+        from storage import index_documents
+        threading.Thread(target=index_documents, daemon=True).start()
+        threading.Thread(target=trending.scheduler, daemon=True).start()
         try:
             main.serve_forever()
         except KeyboardInterrupt:
@@ -99,7 +103,7 @@ def main():
         elif args.command == "token" and args.revoke:
             con.execute("DELETE FROM tokens WHERE name=?", (args.name,))
         else:
-            project = con.execute("SELECT id FROM projects WHERE name=?", (args.project,)).fetchone()
+            project = con.execute("SELECT id FROM library_projects WHERE name=?", (args.project,)).fetchone()
             if not project:
                 raise SystemExit("프로젝트를 찾을 수 없습니다.")
             if args.command == "token":

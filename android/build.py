@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory(dir=output) as temp:
     run(aapt, "link", "-I", platform, "--manifest", "AndroidManifest.xml",
         "-o", apk, work / "resources.zip")
     run("javac", "--release", "11", "-encoding", "UTF-8", "-cp", platform,
-        "-d", classes, "MainActivity.java")
+        "-d", classes, "MainActivity.java", "DownloadFile.java")
     run("jar", "cf", work / "app.jar", "-C", classes, ".")
     run("java", "-cp", tools / "lib/d8.jar", "com.android.tools.r8.D8",
         "--release", "--lib", platform, "--min-api", "29", "--output", work, work / "app.jar")

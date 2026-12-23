@@ -12,8 +12,9 @@ from pathlib import PurePosixPath
 from typing import NamedTuple
 
 from pages import h, hidden, layout
-from storage import LIMIT, SOURCE_TYPES, ensure_folder, safe_name, text, upload
+from storage import SOURCE_TYPES, safe_name, text, upload
 
+LIMIT = 24 * 1024 * 1024
 PART_SIZE = 4 * 1024 * 1024
 
 
@@ -350,7 +351,7 @@ def review(con, fields, files, user, csrf, folders):
     reviewed = "signature" in fields
     commit = reviewed and "part" not in fields
     con.execute("BEGIN IMMEDIATE" if commit else "BEGIN")
-    task = find(con,"SELECT * FROM tasks WHERE id=?",(tid,))
+    task = find(con,"SELECT * FROM active_tasks WHERE id=? AND project_id IN (SELECT id FROM active_projects)",(tid,))
     args = {k:fields.get(k,"") for k in ("old","new","package","replacement","java_only")}
     raw = base64.b64decode(fields.get("payload",""),validate=True) if reviewed else files.get("bundle",[("",b"")])[0][1]
     if len(raw)>LIMIT or any(len(v)>300 for v in args.values()):
@@ -460,7 +461,7 @@ def review(con, fields, files, user, csrf, folders):
 
 def store_changes(con, task, results, fields, user):
     from archive import task_files
-    from app import document
+    from app import create_folder, document
     pid = task["project_id"]
     destinations = [target for row,name,target,*_ in results if target and target != name
                     and fields.get(f"pick_{row['id']}") in ("1","incoming")]
@@ -503,7 +504,7 @@ def store_changes(con, task, results, fields, user):
         fid = doc["folder_id"] if doc else None
         if name!=target:
             directory = dest.parent.as_posix() if len(dest.parts)>1 else ""
-            fid = ensure_folder(con,pid,directory) if directory else con.execute(
+            fid = create_folder(con,pid,directory) if directory else con.execute(
                 "SELECT id FROM folders WHERE project_id=? AND path=''", (pid,)).fetchone()[0]
         folder = con.execute("SELECT * FROM folders WHERE id=?", (fid,)).fetchone()
         extras = [(a[0][12:],a[1]) for a in con.execute(
