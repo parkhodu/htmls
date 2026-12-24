@@ -836,7 +836,11 @@ if (reauth) {
       if (target) target.value = "로그인했습니다. 내용을 확인하고 다시 시도하세요.";
       reauth.close();
     } catch { output.value = "연결을 확인하고 다시 시도하세요."; }
-    finally { button.disabled = false; form.reset(); }
+    finally {
+      button.disabled = false;
+      const password = form.elements.namedItem("password");
+      if (password) password.value = "";
+    }
   };
 }
 async function errorText(res) {
@@ -845,7 +849,7 @@ async function errorText(res) {
       const label = document.createElement("label");
       label.className = "reauth-secret";
       label.innerHTML = '비밀번호<input name="password" type="password" autocomplete="current-password" required autofocus>';
-      reauth.querySelector("output").before(label);
+      reauth.querySelector(".remember").before(label);
       reauth.querySelector("output").value = "내용을 유지한 채 로그인합니다.";
       reauth.showModal();
     }
@@ -864,7 +868,11 @@ document.addEventListener("click", event => {
   if (!link || (!androidApp && (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey))) return;
   event.preventDefault();
   if (androidApp) {
-    if (link.origin === location.origin && /^\/documents\/\d+$/.test(link.pathname)) location.assign(link.href);
+    if (link.origin === location.origin && /^\/documents\/\d+$/.test(link.pathname)) {
+      const url = new URL(link.href);
+      url.searchParams.delete("standalone");
+      location.assign(url);
+    }
   } else window.open(link.href, "_blank", "popup,noopener,noreferrer");
   link.closest("dialog")?.close();
 });
@@ -989,6 +997,9 @@ function zipPreview(view) {
 window.addEventListener("pagehide", () => {
   for (const button of document.querySelectorAll(".zip-reader .links button")) button.click();
 });
+
+const standaloneZip = document.querySelector(".standalone .zip-reader");
+if (standaloneZip) zipPreview(standaloneZip);
 
 function documentTabs(root) {
   const locked = root.querySelector(".zip-reader");
@@ -1707,12 +1718,38 @@ if (trendCalendar) {
   fitCalendar();
   narrow.addEventListener("change", fitCalendar);
 }
-if (document.querySelector(".tn [data-collecting]")) {
+for (const link of document.querySelectorAll(".tn-load")) {
+  const detail = link.parentElement;
+  detail.addEventListener("toggle", async () => {
+    if (!detail.open || !link.isConnected || detail.hasAttribute("aria-busy")) return;
+    detail.setAttribute("aria-busy","true");
+    link.textContent = "상세 정보 불러오는 중…";
+    try {
+      const response = await fetch(link.href,{redirect:"error"});
+      if (!response.ok) throw Error();
+      const page = new DOMParser().parseFromString(await response.text(),"text/html");
+      const loaded = page.querySelector(".tn-detail");
+      if (!loaded) throw Error();
+      detail.querySelector("summary").replaceChildren(...loaded.querySelector("summary").childNodes);
+      loaded.querySelector("summary").remove();
+      link.replaceWith(...loaded.childNodes);
+    } catch {
+      link.textContent = "불러오지 못했습니다. 상세 정보 다시 열기";
+    } finally { detail.removeAttribute("aria-busy"); }
+  });
+}
+const collecting = document.querySelector(".tn [data-collecting]");
+if (collecting) {
   async function checkTrending() {
     try {
       const response = await fetch("/trending/status");
       if (response.redirected || !response.ok) return location.reload();
-      if (!(await response.json()).running) return location.replace("/trending?update=1");
+      const state = await response.json();
+      if (!state.running || state.revision !== Number(collecting.dataset.collecting)) {
+        const url = new URL(location.href);
+        url.searchParams.set("update","1");
+        return location.replace(url);
+      }
       setTimeout(checkTrending, 2000);
     } catch {
       document.querySelector(".tn output").textContent = "수집 상태 확인 실패 · 새로고침해 주세요.";

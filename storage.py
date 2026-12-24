@@ -38,6 +38,14 @@ EXCLUDED = {".git", "node_modules", "build", "target", "dist", ".venv", "__pycac
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT UNIQUE, password TEXT, admin INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER REFERENCES users(id), expires INTEGER);
+CREATE TABLE IF NOT EXISTS remembered_sessions(
+    token TEXT PRIMARY KEY REFERENCES sessions(token) ON DELETE CASCADE,
+    valid_until INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS revoke_password_sessions AFTER UPDATE OF password ON users
+WHEN NEW.password IS NOT OLD.password BEGIN
+    DELETE FROM sessions WHERE user_id=NEW.id;
+END;
 CREATE TABLE IF NOT EXISTS projects(id INTEGER PRIMARY KEY, name TEXT UNIQUE);
 CREATE TABLE IF NOT EXISTS grants(user_id INTEGER REFERENCES users(id), project_id INTEGER REFERENCES projects(id), PRIMARY KEY(user_id,project_id));
 CREATE TABLE IF NOT EXISTS folders(id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id), path TEXT, UNIQUE(project_id,path));

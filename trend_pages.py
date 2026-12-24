@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 
 import trending
 import trend_translate
-from pages import h, hidden, icon
+from pages import h, hidden, icon, page_html
 from trending import PERIODS
 
 
@@ -74,10 +74,10 @@ def month_grid(day, days, period, tab, repo):
 
 
 def ranks(con, day, period, *, offline=False):
-    image = "i.jpeg" if offline else "NULL"
-    join = "LEFT JOIN trend_images i ON i.id=g.image" if offline else ""
-    return con.execute(f"""SELECT r.*,g.info,g.image,{image} AS jpeg FROM trend_rows r
-        LEFT JOIN trend_guides g ON g.repo=r.repo AND g.day=r.day {join}
+    if not offline:
+        return con.execute("SELECT * FROM trend_rows WHERE day=? AND period=? ORDER BY rank",(day,period)).fetchall()
+    return con.execute("""SELECT r.*,g.info,g.image,i.jpeg FROM trend_rows r
+        LEFT JOIN trend_guides g ON g.repo=r.repo AND g.day=r.day LEFT JOIN trend_images i ON i.id=g.image
         WHERE r.day=? AND r.period=? ORDER BY r.rank""",(day,period)).fetchall()
 
 
@@ -96,7 +96,7 @@ def localized(text,korean):
             f'<span class="tn-en" lang="en">{h(text)}</span>')
 
 
-def guide(row,korean):
+def guide(row,korean, *, opened=False):
     info = json.loads(row["info"]) if row["info"] else {}
     sections = info.get("sections",{})
     source = f'https://github.com/{row["repo"]}#readme'
@@ -154,13 +154,27 @@ def guide(row,korean):
     if korean and any(s in korean for s in trend_translate.sources([row])):
         switch = ('<div class="tn-language"><span>한국어 자동 번역</span>'
                   '<label><input type="checkbox"> 영어 원문 보기</label></div>')
-    return f"""<details class="tn-detail"><summary>자세히 보기 <span>{hint}</span></summary>{switch}
+    return f"""<details class="tn-detail"{" open" if opened else ""}><summary>자세히 보기 <span>{hint}</span></summary>{switch}
       <div class="tn-overview">{photo}<div>{lead}</div></div>
       {"".join(panels)}{dependencies}<div class="tn-sources">{"".join(links)}</div></details>"""
 
 
+def guide_page(con,row):
+    korean = trend_translate.cached(con,trend_translate.sources([row]))
+    return page_html(row["repo"], f"""<body><main class="tn tn-file"><h1>{link(row["repo"])}</h1>
+        {guide(row,korean,opened=True)}</main></body>""")
+
+
+def badge(row):
+    fields = [row["category"]]
+    if row["lang"] and row["lang"] != row["category"]:
+        fields.append(row["lang"])
+    return h(" · ".join(fields))
+
+
 def cards(con, rows, watching=(), csrf=""):
-    korean = trend_translate.cached(con,trend_translate.sources(rows))
+    if not csrf:
+        korean = trend_translate.cached(con,trend_translate.sources(rows))
     html = []
     for r in rows:
         repo, day, period = r["repo"], r["day"], r["period"]
@@ -168,15 +182,17 @@ def cards(con, rows, watching=(), csrf=""):
         if csrf:
             follow = star(repo, repo.lower() in watching, csrf, day, period, "rank")
             chart = f'<a class="tn-chartlink" href="{h(url(day, period, "history", repo))}" title="추이" aria-label="{h(repo)} 추이">{icon("trend")}</a>'
-        badge = h(r["category"])
-        if r["lang"] and r["lang"] != r["category"]:
-            badge += f' · {h(r["lang"])}'
+            query = urlencode(dict(day=day,period=period,repo=repo))
+            detail = f"""<details class="tn-detail"><summary>자세히 보기</summary>
+              <a class="tn-load" href="/trending/guide?{h(query)}">상세 정보 열기</a></details>"""
+        else:
+            detail = guide(r,korean)
         note = r["note"] or f'{r["repo"]}는 {PERIODS[period]} {r["rank"]}위로 이 기간에 별 {r["gain"]:,}개가 추가됐습니다.'
         html.append(f"""<article class="tn-card" id="repo-{period}-{repo}">
           <b class="tn-rank">{r["rank"]}</b>
-          <div class="tn-body"><div class="tn-row">{link(repo)}<span>{badge}</span></div>
+          <div class="tn-body"><div class="tn-row">{link(repo)}<span>{badge(r)}</span></div>
           <p>{h(note)}</p><div class="tn-stats"><span>★ {r["stars"]:,}</span><b>+{r["gain"]:,} {PERIODS[period]}</b>
-          <span>포크 {r["forks"]:,}</span>{chart}</div></div>{follow}{guide(r,korean)}</article>""")
+          <span>포크 {r["forks"]:,}</span>{chart}</div></div>{follow}{detail}</article>""")
     return "".join(html)
 
 
@@ -249,7 +265,42 @@ def watchlist(con, watching, csrf, day, period):
     return content
 
 
+def search(con, q, offset, selected_day, selected_period):
+    # Show the latest matching chart per repository, preferring daily on ties.
+    rows = con.execute("""WITH matches AS (
+        SELECT r.day,r.period,r.rank,r.repo,r.lang,r.category,r.note,r.detail,k.korean,
+            row_number() OVER (PARTITION BY r.repo ORDER BY r.day DESC,
+                CASE r.period WHEN 'daily' THEN 1 WHEN 'weekly' THEN 2 ELSE 3 END) AS position
+        FROM trend_rows r LEFT JOIN trend_ko k ON k.original=r.detail
+        WHERE instr(lower(r.repo),lower(?1)) OR instr(lower(r.lang),lower(?1))
+           OR instr(lower(r.category),lower(?1)) OR instr(lower(r.note),lower(?1))
+           OR instr(lower(r.detail),lower(?1)) OR instr(lower(k.korean),lower(?1)))
+        SELECT * FROM matches WHERE position=1 ORDER BY day DESC,rank,repo LIMIT 31 OFFSET ?2""",
+        (q,offset)).fetchall()
+    result = '<p>전체 수집일에서 검색했습니다. 저장소별로 가장 최근에 일치한 순위를 표시합니다.</p>'
+    if not rows:
+        result += '<p class="tn-empty">검색 결과가 없습니다. 다른 검색어를 입력해 보세요.</p>'
+    for row in rows[:30]:
+        day,period,repo = row["day"],row["period"],row["repo"]
+        target = url(day,period) + f"#repo-{period}-{repo}"
+        texts = [row["korean"], row["detail"], row["note"]]
+        description = next((s for s in texts if s and q.casefold() in s.casefold()), None)
+        if not description:
+            description = row["korean"] or row["detail"] or row["note"]
+        result += f"""<article class="tn-result"><div class="tn-row">{link(repo)}
+            <span>{badge(row)}</span>
+            <a href="{h(target)}">{day} · {PERIODS[period]} {row["rank"]}위</a></div>
+            <p>{h(description)}</p></article>"""
+    def more(start,label):
+        target = url(selected_day,selected_period) + "&" + urlencode(dict(q=q,offset=start))
+        return f'<a href="{h(target)}">{label}</a>'
+    previous = more(max(0,offset-30),"← 이전") if offset else ""
+    following = more(offset+30,"다음 →") if len(rows)>30 else ""
+    return result + f'<div class="tn-row">{previous}{following}</div>'
+
+
 def page(con, uid, csrf, params):
+    revision = trending.revision
     days = {row[0] for row in con.execute("SELECT day FROM trend_days")}
     day = params.get("day")
     if day not in days or params.get("tab") == "watch":
@@ -267,25 +318,31 @@ def page(con, uid, csrf, params):
     message = "순위·상세 정보와 한국어 번역을 업데이트하고 있습니다." if busy else trending.notice if params.get("update") or "실패" in trending.notice else ""
     if params.get("failed"):
         message = "저장소를 확인할 수 없습니다. 이름과 GitHub 조회 제한을 확인하세요."
-    feedback = f'<output role="status" {"data-collecting" if busy else ""}>{h(message)}</output>' if message else ""
-    download = f'<a class="tn-download" href="/trending/export?day={day}" download title="HTML 저장">{icon("download")} HTML</a>' if day else ""
+    collecting = f'data-collecting="{revision}"' if busy else ""
+    feedback = f'<output role="status" {collecting}>{h(message)}</output>' if message else ""
+    q = params.get("q","").strip()[:120] if tab == "rank" else ""
+    download = f'<a class="tn-download" href="/trending/export?day={day}" download title="HTML 저장">{icon("download")} HTML</a>' if day and not q else ""
     header = f"""<div class="tn-head"><h1>GitHub 트렌딩</h1>{download}
       <form method="post" action="/trending/refresh">{hidden("csrf",csrf)}
       <button class="primary" {"disabled" if busy else ""}>{icon("refresh")} 지금 업데이트</button></form></div>{feedback}"""
     if not day:
         return f'<section class="tn">{header}<p class="tn-empty">아직 수집한 순위가 없습니다. 매일 오전 9시(한국 시간)에 수집합니다.</p></section>'
-    snap = con.execute("SELECT * FROM trend_days WHERE day=?", (day,)).fetchone()
     def choice(target, label, active):
         current = ' aria-current="page"' if active else ""
         return f'<a href="{h(target)}"{current}>{label}</a>'
     nav = "".join(choice(url(day,period,k), name, tab == k) for k,name in tabs.items())
-    grid = month_grid(day, days, period, tab, repo)
-    meta = f'{day} · {snap["updated"]} 수집' if snap["updated"] else f'{day} · 이전 보고서'
-    original = f'<a href="/versions/{snap["version"]}/original" download>기존 HTML 원본</a>' if snap["version"] else ""
-    if tab == "watch":
+    grid = ""
+    if q:
+        raw = params.get("offset","")
+        offset = int(raw) if re.fullmatch("[0-9]{1,8}",raw) else 0
+        content = search(con,q,offset,day,period)
+    elif tab == "watch":
         content = watchlist(con, watching, csrf, day, period)
-        grid = ""
     else:
+        snap = con.execute("SELECT * FROM trend_days WHERE day=?", (day,)).fetchone()
+        grid = month_grid(day, days, period, tab, repo)
+        meta = f'{day} · {snap["updated"]} 수집' if snap["updated"] else f'{day} · 이전 보고서'
+        original = f'<a href="/versions/{snap["version"]}/original" download>기존 HTML 원본</a>' if snap["version"] else ""
         rows = ranks(con, day, period)
         choices = "".join(choice(url(day,k,tab,repo), name, period==k) for k,name in PERIODS.items())
         content = f'<div class="tn-period"><div>{choices}</div><span>{meta}</span></div>'
@@ -295,5 +352,12 @@ def page(con, uid, csrf, params):
             content += f'<details class="tn-summary"><summary>하루 요약</summary><p>{h(snap["summary"])}</p></details>'
             content += cards(con, rows, watching, csrf)
         grid = f'<div class="tn-side">{grid}<div class="tn-foot">매일 오전 9시 · 한국 시간 {original}</div></div>'
+    if tab == "rank":
+        reset = f'<a href="{h(url(day,period))}">검색 해제</a>' if q else ""
+        content = f"""<form class="tn-row tn-search" action="/trending" role="search" aria-label="트렌딩 검색">
+            {hidden("day",day)}{hidden("period",period)}
+            <input type="search" name="q" value="{h(q)}" maxlength="120" placeholder="전체 수집일 · 저장소, 언어, 분류, 설명"
+            aria-label="전체 수집일에서 저장소, 언어, 분류, 설명 검색">
+            <button>{icon("search")}검색</button>{reset}</form>""" + content
     return f"""<section class="tn">{header}<nav class="tn-tabs" aria-label="트렌딩 메뉴">{nav}</nav>
       <div class="tn-layout">{grid}<div class="tn-content">{content}</div></div></section>"""

@@ -45,6 +45,10 @@ p.tn-summary,.tn-summary p { color:#334662; margin-top:9px; text-wrap:wrap; whit
 .tn-body { min-width:0; }
 .tn-row { flex-wrap:wrap; gap:5px 12px; }
 .tn-row input { flex:1; }
+.tn .tn-search { margin-bottom:14px; }
+.tn-search input { min-width:min(205px,100%); }
+.tn-result { padding:12px 0; border-top:1px solid var(--edge); }
+.tn-result .tn-row a:last-child { margin-left:auto; }
 .tn-row span { color:var(--muted); font-size:12px; }
 .tn .tn-name { color:#172d54; font-size:17px; font-weight:700; letter-spacing:-.02em; }
 .tn-stats { font-size:13px; color:var(--muted); gap:14px; flex-wrap:wrap; }

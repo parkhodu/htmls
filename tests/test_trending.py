@@ -1,4 +1,5 @@
 import io
+import json
 import re
 import unittest
 
@@ -39,6 +40,31 @@ class TrendingTests(unittest.TestCase):
         body = urlencode(dict(csrf=self.workspace.csrf, **fields)).encode()
         return test_workspace.call(path, "POST", body, "application/x-www-form-urlencoded", self.workspace.owner)
 
+    def guide(self, day="2026-12-23", period="daily"):
+        return self.get(f"/trending/guide?day={day}&period={period}&repo=team/tool")[2].decode()
+
+    def test_search_all_dates_and_periods(self):
+        self.legacy()
+        with patch("trending.fetch", return_value=GITHUB.replace("team/tool","owner/app")):
+            trending.collect(self.now)
+        with database() as con:
+            con.execute("INSERT INTO trend_ko SELECT detail, '화면 제어' FROM trend_rows WHERE repo='owner/app' LIMIT 1")
+            con.execute("DELETE FROM trend_rows WHERE repo='team/tool' AND period<>'weekly'")
+        for query in ("TEAM/TOOL", "기존 한국어", "도구", "기존 개요"):
+            page = self.get("/trending?" + urlencode({"q":query}))[2].decode()
+            self.assertIn("2026-12-21 · 주간 1위", page)
+            self.assertIn("period=weekly#repo-weekly-team/tool", page)
+            self.assertNotIn("owner/app",page)
+        for query in ("DESKTOP", "화면 제어", "pYthon"):
+            page = self.get("/trending?" + urlencode({"q":query}))[2].decode()
+            self.assertEqual(page.count(">owner/app</a>"),1)
+            self.assertIn("2026-12-23 · 일간 1위",page)
+        for query in ("%", "_", '<script>alert("x")</script>'):
+            page = self.get("/trending?" + urlencode({"q":query}))[2].decode()
+            self.assertIn("검색 결과가 없습니다",page)
+            self.assertNotIn("<script>alert",page)
+        self.assertIn('name="q"',self.get("/trending?q=%20%20")[2].decode())
+
     def legacy(self, extra=False):
         with database() as con:
             con.execute("INSERT INTO projects VALUES(3,'깃허브 트렌딩')")
@@ -63,7 +89,7 @@ class TrendingTests(unittest.TestCase):
         self.assertIn('aria-label="2026-12-21"', html)
         self.assertNotIn("순위 변화", html)
         self.assertIn("2026-12-21 대비 순위 변화", self.get("/trending?tab=history")[2].decode())
-        self.assertIn("기존 개요", self.get("/trending?day=2026-12-21&period=weekly")[2].decode())
+        self.assertIn("기존 개요", self.guide("2026-12-21","weekly"))
         status, headers, body = self.get("/trending/export?day=2026-12-23")
         self.assertIn("github-trending-2026-12-23.html", headers["Content-Disposition"])
         self.assertEqual((status, body.count(b'<article')), (200, 3))
@@ -102,7 +128,16 @@ class TrendingTests(unittest.TestCase):
         with database() as con:
             self.assertEqual(con.execute("SELECT count(*) FROM trend_images").fetchone()[0],1)
             self.assertEqual(con.execute("SELECT count(*) FROM trend_guides").fetchone()[0],2)
-        html = self.get("/trending?period=weekly")[2].decode()
+        page = self.get("/trending?period=weekly")[2].decode()
+        detail_url = "/trending/guide?day=2026-12-24&period=weekly&repo=team%2Ftool"
+        self.assertIn(detail_url.replace("&","&amp;"),page)
+        self.assertNotIn("pip install tool",page)
+        self.assertNotIn("/trending/image/",page)
+        self.assertEqual(test_workspace.call(detail_url)[0],303)
+        reader,_ = self.workspace.login("reader")
+        self.assertEqual(test_workspace.call(detail_url,cookie=reader)[0],404)
+        self.assertEqual(self.get(detail_url.replace("tool","absent"))[0],404)
+        html = self.guide("2026-12-24","weekly")
         for value in ("pip install tool","tool run &lt;input&gt;","활용 예시","도입 사례","일일 보고서","기관 적용 기록",
                       "https://github.com/public/demo","https://github.com/team/tool/wiki","테스트 화면"):
             self.assertIn(value,html)
@@ -126,7 +161,7 @@ class TrendingTests(unittest.TestCase):
             raise OSError()
         with patch("trending.fetch",side_effect=unavailable):
             self.assertEqual(trending.collect(self.now),(0,1))
-        self.assertIn("일일 보고서",self.get("/trending?day=2026-12-23")[2].decode())
+        self.assertIn("일일 보고서",self.guide())
 
     def test_korean_markdown_and_example_source_restrictions(self):
         html = """<article class="markdown-body"><h2>Usage</h2><p>English description</p>
@@ -155,7 +190,7 @@ class TrendingTests(unittest.TestCase):
         self.assertNotIn("cases",info["sections"])
         with patch("trending.fetch",return_value=GITHUB):
             self.assertEqual(trending.collect(self.now),(0,1))
-        self.assertIn("team/tool#readme",self.get("/trending")[2].decode())
+        self.assertIn("team/tool#readme",self.guide())
 
     def test_korean_translation_cache_original_switch_and_code(self):
         readme = """<article class="markdown-body"><h2>Examples</h2>
@@ -177,8 +212,7 @@ class TrendingTests(unittest.TestCase):
         self.assertEqual(seen.count("Run <1> to see all projects."),1)
         self.assertNotIn("demo --list","".join(seen))
         self.assertNotIn("한국어 예시입니다.","".join(seen))
-        for url in ("/trending","/trending?period=weekly","/trending/export?day=2026-12-23"):
-            page = self.get(url)[2].decode()
+        for page in (self.guide(), self.guide(period="weekly"), self.get("/trending/export?day=2026-12-23")[2].decode()):
             self.assertIn("영어 원문 보기",page)
             self.assertIn('lang="ko">demo --list 명령으로 프로젝트를 조회합니다.',page)
             self.assertIn('lang="en">Run demo --list to see all projects.',page)
@@ -195,7 +229,7 @@ class TrendingTests(unittest.TestCase):
             trending.collect(self.now)
         with patch("trend_translate.batch_model",side_effect=OSError), self.assertLogs(level="WARNING"):
             self.assertFalse(trend_translate.translate_day("2026-12-23"))
-        page = self.get("/trending")[2].decode()
+        page = self.guide()
         self.assertIn("desktop automation",page)
         self.assertNotIn("영어 원문 보기",page)
         for output in ("옵션 누락","중복 <1> <1>","번호 오류 <2>","English <1>"):
@@ -208,6 +242,24 @@ class TrendingTests(unittest.TestCase):
         self.assertIn("깃허브 트렌딩", self.get("/")[2].decode())
         with database() as con:
             self.assertFalse(con.execute("SELECT 1 FROM trend_days").fetchone())
+
+    def test_rankings_are_visible_before_readme_collection_finishes(self):
+        before = json.loads(self.get("/trending/status")[2])
+        def enrich(day, periods):
+            status = json.loads(self.get("/trending/status")[2])
+            self.assertTrue(status["running"])
+            self.assertGreater(status["revision"], before["revision"])
+            page = self.get("/trending")[2].decode()
+            self.assertIn('data-collecting="%d"' % status["revision"], page)
+            self.assertIn(">team/tool</a>",page)
+            return 0
+
+        with patch("trending.fetch",return_value=GITHUB), patch("trending.enrich",side_effect=enrich) as detail, \
+                patch("trend_translate.translate_day",return_value=True), patch("trending.notice",""):
+            trending.refresh()
+            detail.assert_called_once()
+            self.assertIn("업데이트 완료",trending.notice)
+        self.assertFalse(json.loads(self.get("/trending/status")[2])["running"])
 
     def test_daily_schedule_atomic_retry(self):
         with database() as con:

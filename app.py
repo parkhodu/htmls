@@ -36,6 +36,8 @@ SECRET = secrets.token_bytes(48)
 COOKIE = "docs_session"
 STATIC = {"favicon.svg", "app.css", "base.css", "tokens.css", "app.js", "zip-native.min.js", "editor.js", "archive.css", "trending.css"}
 SESSION_TTL = 12 * 3600
+REMEMBER_TTL = 30 * 24 * 3600
+REMEMBER_LIMIT = 180 * 24 * 3600
 NEXT_TRIES = {}
 NOTES_SQL = "SELECT n.*,v.document_id FROM notes n LEFT JOIN versions v ON v.id=n.version_id"
 
@@ -106,13 +108,19 @@ def form(env):
 def session(env, con):
     cookie = SimpleCookie(env.get("HTTP_COOKIE", ""))
     raw = cookie[COOKIE].value if COOKIE in cookie else ""
-    user = con.execute("""SELECT u.* FROM users u JOIN sessions s ON s.user_id=u.id
+    user = con.execute("""SELECT u.*,s.expires,r.valid_until FROM users u JOIN sessions s ON s.user_id=u.id
+                          LEFT JOIN remembered_sessions r ON r.token=s.token
                           WHERE s.token=? AND s.expires>?""", (digest(raw), int(time.time()))).fetchone()
     return raw, user
 
 
 def signed(value):
     return hmac.new(SECRET, value.encode(), hashlib.sha256).hexdigest()
+
+
+def csrf_token(raw):
+    # Open forms should remain valid across restarts, only for the same session.
+    return hmac.new(raw.encode(), b"devarchive:csrf", hashlib.sha256).hexdigest()
 
 
 def cookie(raw, age):
@@ -752,7 +760,6 @@ def app_route(env, con):
             raise WebError(404, "편집기 파일이 없습니다.")
         return response(file.read_bytes(), kind="text/javascript" if file.suffix == ".js" else mimetypes.guess_type(file.name)[0] or "application/octet-stream")
     raw, user = session(env, con)
-    csrf = signed(raw)
     if method == "POST" and env.get("HTTP_ORIGIN") not in (None, APP_ORIGIN):
         raise WebError(403, "요청 주소를 확인하세요.")
     if path == "/login":
@@ -764,24 +771,45 @@ def app_route(env, con):
             if NEXT_TRIES.get(addr, 0) > now:
                 return response(pages.login("잠시 후 다시 시도하세요."), 429)
             values, _ = form(env)
+            remember = values.get("remember") == "1"
             account = con.execute("SELECT * FROM users WHERE name=?", (values.get("username", ""),)).fetchone()
             actual = account["password"] if account else "0" * 32 + ":" + "0" * 128
             attempt = password_hash(values.get("password", "")[:512], actual.split(":", 1)[0])
             if not account or not hmac.compare_digest(actual, attempt):
                 NEXT_TRIES[addr] = now + 3
-                return response(pages.login("계정 또는 비밀번호를 확인하세요."), 401)
+                return response(pages.login("계정 또는 비밀번호를 확인하세요.", remember), 401)
             expected = env.get("HTTP_X_DEVARCHIVE_USER")
             if expected is not None and expected != str(account["id"]):
                 raise WebError(403, "편집을 시작한 계정으로 로그인하세요.")
+            ttl = REMEMBER_TTL if remember else SESSION_TTL
+            con.execute("DELETE FROM sessions WHERE expires<=? OR token=?", (now, digest(raw)))
             raw = secrets.token_urlsafe(36)
-            con.execute("DELETE FROM sessions WHERE expires<=?", (now,))
-            con.execute("INSERT INTO sessions VALUES(?,?,?)", (digest(raw), account["id"], now + SESSION_TTL))
+            token = digest(raw)
+            con.execute("INSERT INTO sessions VALUES(?,?,?)", (token, account["id"], now + ttl))
+            if remember:
+                con.execute("INSERT INTO remembered_sessions VALUES(?,?)", (token, now + REMEMBER_LIMIT))
             if expected is not None:
-                status, data, headers = as_json({"csrf":signed(raw)})
-                return status, data, [*headers, cookie(raw, SESSION_TTL)]
-            return go("/", [cookie(raw, SESSION_TTL)])
+                status, data, headers = as_json({"csrf":csrf_token(raw)})
+                return status, data, [*headers, cookie(raw, ttl)]
+            return go("/", [cookie(raw, ttl)])
     if not user:
         return go("/login")
+    status, data, headers = authenticated_route(env, con, path, method, raw, user)
+    if user["valid_until"] and status < 400 and path != "/logout":
+        # Background polling and asset downloads shouldn't keep an idle device signed in.
+        activity = method == "POST" or (method == "GET" and dict(headers).get("Content-Type","").startswith("text/html"))
+        now = int(time.time())
+        expires = min(now + REMEMBER_TTL, user["valid_until"])
+        if activity and expires >= user["expires"] + 86400:
+            updated = con.execute("UPDATE sessions SET expires=? WHERE token=? AND expires>? AND expires<?",
+                                  (expires, digest(raw), now, expires))
+            if updated.rowcount:
+                headers.append(cookie(raw, expires - now))
+    return status, data, headers
+
+
+def authenticated_route(env, con, path, method, raw, user):
+    csrf = csrf_token(raw)
     params = query(env)
     if path == "/worklog/export" and user["admin"] and method in ("GET","HEAD"):
         fmt = params.get("format","md")
@@ -791,6 +819,14 @@ def app_route(env, con):
         mime = "text/csv" if fmt == "csv" else "text/markdown"
         return attachment(content.encode("utf-8-sig" if fmt=="csv" else "utf-8"),
                           f"worklog-{stamp}.{fmt}", mime+"; charset=utf-8")
+    if method == "GET" and user["admin"] and path == "/trending/status":
+        return as_json({"running": trending.running.locked(), "revision": trending.revision})
+    if method == "GET" and user["admin"] and path == "/trending/guide":
+        row = find(con, """SELECT r.repo,r.detail,g.info,g.image,NULL AS jpeg FROM trend_rows r
+            LEFT JOIN trend_guides g ON g.day=r.day AND g.repo=r.repo
+            WHERE r.day=? AND r.period=? AND r.repo=?""",
+            (params.get("day"),params.get("period"),params.get("repo")))
+        return response(trend_pages.guide_page(con,row))
     if method in ("GET","HEAD") and user["admin"] and (image := re.fullmatch(r"/trending/image/([0-9a-f]{64})",path)):
         photo = find(con,"SELECT jpeg FROM trend_images WHERE id=?", (image[1],))
         return response(photo["jpeg"],kind="image/jpeg")
@@ -1038,8 +1074,6 @@ def app_route(env, con):
     if path == "/worklog" and user["admin"]:
         return response(pages.layout("업무일지", worklog.page(con, csrf, params), user, csrf, folders=folders, library=True))
     if path.startswith("/trending") and user["admin"]:
-        if path == "/trending/status":
-            return as_json({"running": trending.running.locked()})
         if path == "/trending/export":
             day = find(con, "SELECT * FROM trend_days WHERE day=?", (params.get("day"),))
             return attachment(trend_pages.export(con, day).encode(), f"github-trending-{day['day']}.html")
@@ -1128,7 +1162,8 @@ def app_route(env, con):
             ORDER BY t.updated DESC,t.id DESC""",(doc["id"],doc["project_id"])).fetchall() if doc["project_id"] in full else ()
         return response(pages.document(user, csrf, doc, ver, versions, files, preview, VIEWER_ORIGIN, folders, notes,
                                        archive.document_actions(con, user, csrf, doc, ver), pane=params.get("pane")=="1",tasks=tasks,
-                                       extracted=next((r for r in zip_roots(con, folders) if r["version_id"] == selected), None)))
+                                       extracted=next((r for r in zip_roots(con, folders) if r["version_id"] == selected), None),
+                                       standalone=params.get("standalone")=="1"))
     if matched := re.fullmatch(r"/versions/(\d+)/(original|source|file|image)", path):
         ver = version(con, int(matched[1]))
         doc = document(con, ver["document_id"])

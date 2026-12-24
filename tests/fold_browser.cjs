@@ -30,12 +30,19 @@ async function exercise(browser, touch) {
     assert(rect && rect.y>=0 && rect.y+rect.height<=p.viewportSize().height+1,selector);
   };
   await p.goto(url+"/login");
+  assert.equal(await p.isChecked(".login [name=remember]"),false);
+  await click(".login .remember");
   await p.fill(".login [name=username]","owner");
   await p.fill(".login [name=password]","test-only-password");
   await resize(380,330);
   await onscreen(".login button");
   await click(".login button");
   await show("#documents");
+  const remembered = async()=>{
+    const cookie = (await p.context().cookies(url)).find(c=>c.name==="docs_session");
+    assert(cookie.httpOnly && cookie.sameSite==="Strict" && cookie.expires>Date.now()/1000+29*86400);
+  };
+  await remembered();
   await click("#menu");
   assert.equal(await back(),"handled");
   await click(".search-toggle");
@@ -119,8 +126,10 @@ async function exercise(browser, touch) {
   await show("#reauth");
   assert.equal((await p.inputValue("#source"))===draft+"y",true);
   await p.fill("#reauth [name=password]","test-only-password");
+  await click("#reauth .remember");
   await click("#reauth .primary");
   await p.waitForSelector("#reauth",{state:"hidden"});
+  await remembered();
   await save();
   await show(".reading-page");
   await click('[data-tab="source"]');
@@ -207,6 +216,7 @@ async function exercise(browser, touch) {
   await click("#menu");
   await click(".logout button");
   await show(".login");
+  assert(!(await p.context().cookies(url)).some(c=>c.name==="docs_session"));
   await resize(380,700);
 
   assert.deepEqual(errors,[]);
@@ -226,8 +236,12 @@ async function exercise(browser, touch) {
     await pc.click(".login button");
     await pc.goto(url+"/documents/1?version=1");
     const [popup] = await Promise.all([pc.context().waitForEvent("page",{timeout:5000}),pc.click(".doc-tabs a.new-window")]);
-    await popup.waitForURL(url+"/documents/1?version=1",{timeout:5000});
+    await popup.waitForURL(url+"/documents/1?version=1&standalone=1",{timeout:5000});
     assert(await popup.evaluate(()=>window.opener===null));
+    assert.equal(await popup.locator("header, aside, .doc-tabs, #palette").count(),0);
+    await popup.frameLocator("iframe.preview").getByText("One",{exact:true}).waitFor({timeout:5000});
+    assert(await popup.locator("iframe.preview").evaluate(frame=>
+      frame.clientWidth===innerWidth && frame.clientHeight===innerHeight));
     console.log("desktop popup OK");
   } finally { await browser.close(); }
 })().catch(e=>{

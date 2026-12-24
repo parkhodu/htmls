@@ -96,7 +96,7 @@ def layout(title, content, user=None, csrf="", query="", *, folders=(), active=N
               <div class="section-head"><h2>다시 로그인</h2><button data-close aria-label="닫기">×</button></div>
               <form class="stack" method="post" action="/login">
               <label>계정<input name="username" autocomplete="username" readonly value="{h(user['name'])}"></label>
-              <output role="status"></output><button class="primary">로그인</button></form></dialog>"""
+              {remember_login()}<output role="status"></output><button class="primary">로그인</button></form></dialog>"""
         dialogs += f"""<dialog id="search" aria-label="문서 통합검색">
           <form class="search" action="/" role="search">{search}
           <button>검색</button><button type="button" data-close aria-label="닫기">×</button></form></dialog>"""
@@ -114,6 +114,11 @@ def layout(title, content, user=None, csrf="", query="", *, folders=(), active=N
         header = f"""<button class="icon" id="menu" aria-controls="drawer" aria-label="메뉴">{icon("menu")}</button>
           {header}<button class="icon search-toggle" data-dialog="search" aria-label="통합검색" title="통합검색">{icon("search")}</button>
           {add}{actions}"""
+    return page_html(title, f"""<body class="{"shell" if user else ""}"><header class="top"><div class="bar">{header}</div></header>
+{sidebar}<main>{content}</main>{dialogs}</body>""")
+
+
+def page_html(title, body):
     return f"""<!doctype html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{h(title)} | DevArchive</title>
@@ -121,8 +126,7 @@ def layout(title, content, user=None, csrf="", query="", *, folders=(), active=N
 <link rel="icon" href="/static/favicon.svg?v={STATIC_VERSION["favicon.svg"]}" type="image/svg+xml" sizes="any">
 {STYLESHEETS}
 <script src="/static/app.js?v={STATIC_VERSION["app.js"]}" defer blocking="render"></script></head>
-<body class="{"shell" if user else ""}"><header class="top"><div class="bar">{header}</div></header>
-{sidebar}<main>{content}</main>{dialogs}</body></html>"""
+{body}</html>"""
 
 
 def hidden(name, value):
@@ -140,12 +144,17 @@ def offline_page(title, content):
     </style><h1>{h(title)}</h1>{content}</html>"""
 
 
-def login(error=""):
+def remember_login(checked=False):
+    return f'<label class="remember"><input type="checkbox" name="remember" value="1"{" checked" if checked else ""}>이 기기에서 로그인 유지 (사용 시 자동 연장)</label>'
+
+
+def login(error="", remember=False):
     warning = f'<p role="alert" class="error">{h(error)}</p>' if error else ""
     return layout("로그인", f"""<section class="login"><h1>로그인</h1>{warning}
       <form class="stack" action="/login" method="post">
       <label>계정 <input name="username" required autocomplete="username"></label>
       <label>비밀번호 <input name="password" type="password" required autocomplete="current-password"></label>
+      {remember_login(remember)}
       <button class="primary">로그인</button></form>{android_download()}</section>""")
 
 
@@ -412,7 +421,7 @@ def home(user, csrf, folders, project, folder, notes, docs, query="", last_folde
 
 
 def new_window_link(did, vid):
-    return (f'<a class="new-window" href="/documents/{did}?version={vid}" '
+    return (f'<a class="new-window" href="/documents/{did}?version={vid}&amp;standalone=1" '
             f'target="_blank" rel="noopener noreferrer">{icon("external")}새 창에서 보기</a>')
 
 
@@ -454,7 +463,7 @@ def file_size(size):
     return f"{size/1024**2:.1f} MB"
 
 
-def document(user, csrf, doc, version, versions, files, preview, viewer_origin, folders, notes, actions, pane=False, tasks=(), extracted=None):
+def document(user, csrf, doc, version, versions, files, preview, viewer_origin, folders, notes, actions, pane=False, tasks=(), extracted=None, standalone=False):
     did, vid = doc["id"], version["id"]
 
     def version_row(row):
@@ -518,12 +527,16 @@ def document(user, csrf, doc, version, versions, files, preview, viewer_origin, 
         source = f'<img class="image-preview" alt="{h(doc["title"])}" src="/versions/{vid}/image">'
     if pdf:
         source = (f'<iframe class="preview" data-original="{h(version["filename"])}" data-pdf="/versions/{vid}/file?{urlencode({"name": version["entry"]})}" title="{h(doc["title"])} PDF 미리보기" '
-                  f'src="{h(preview)}" referrerpolicy="no-referrer"></iframe>'
-                  f'<a href="{h(preview)}" target="_blank" rel="noopener noreferrer">PDF 미리보기 새 탭에서 열기</a>')
-    body = source or f"""<div class="rendered" data-doc="{did}">{"" if pane else controls}
-      <div class="viewport"><div class="sheet"><iframe class="preview" title="{h(doc["title"])} 미리보기" src="{h(preview)}"
-      data-origin="{h(viewer_origin)}" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe></div></div></div>
-      """
+                  f'src="{h(preview)}" referrerpolicy="no-referrer"></iframe>')
+        if not standalone:
+            source += f'<a href="{h(preview)}" target="_blank" rel="noopener noreferrer">PDF 미리보기 새 탭에서 열기</a>'
+    body = source or f"""<iframe class="preview" title="{h(doc["title"])} 미리보기" src="{h(preview)}"
+      data-origin="{h(viewer_origin)}" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>"""
+    if standalone:
+        return page_html(doc["title"], f'<body class="shell standalone"><main data-panel="body">{body}</main></body>')
+    if not source:
+        body = f"""<div class="rendered" data-doc="{did}">{"" if pane else controls}
+          <div class="viewport"><div class="sheet">{body}</div></div></div>"""
     tabs = "".join(f'<button data-tab="{key}" aria-pressed="{str(key=="body").lower()}">{caption}</button>'
                    for key,caption in (("body","본문"),("source","소스"),("versions","버전 이력"),("details","상세 정보"))
                    if key != "source" or source_link)

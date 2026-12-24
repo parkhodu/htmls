@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -74,6 +75,81 @@ class WorkspaceTests(unittest.TestCase):
     def browser_upload(self, filename, payload, **fields):
         body, kind = upload_body(filename, payload, self.csrf, 2, **fields)
         return call("/upload", "POST", body, kind, self.owner)
+
+    def test_remember_login_expiry_and_restart(self):
+        start = int(time.time())
+        kind = "application/x-www-form-urlencoded"
+        with patch("app.time.time", return_value=start) as clock:
+            for remember, ttl in (({}, 43200), ({"remember":"1"}, 2592000)):
+                clock.return_value = start
+                data = urlencode(dict(username="owner",password="test-only-password",**remember)).encode()
+                status, headers, _ = call("/login","POST",data,kind)
+                self.assertEqual(status,303)
+                self.assertIn(f"Max-Age={ttl}",headers["Set-Cookie"])
+                cookie = headers["Set-Cookie"].split(";")[0]
+                clock.return_value = start + ttl - 1
+                self.assertEqual(call("/login",cookie=cookie)[1]["Location"],"/")
+                clock.return_value += 1
+                self.assertEqual(call("/",cookie=cookie)[1]["Location"],"/login")
+        with patch("app.SECRET",os.urandom(48)):
+            self.assertEqual(self.archive_post("/logout",csrf="invalid")[0],403)
+            status, headers, _ = self.archive_post("/logout")
+            self.assertEqual(status,303)
+            self.assertIn("Max-Age=0",headers["Set-Cookie"])
+            self.assertEqual(call("/",cookie=self.owner)[1]["Location"],"/login")
+
+    def test_remembered_device_renews_on_use_and_stops_on_logout(self):
+        start = int(time.time())
+        day = 86400
+        data = urlencode(dict(username="owner",password="test-only-password",remember=1)).encode()
+        with patch("app.time.time",return_value=start) as clock:
+            _, headers, _ = call("/login","POST",data,"application/x-www-form-urlencoded")
+            cookie = headers["Set-Cookie"].split(";")[0]
+            self.assertNotIn("Set-Cookie",call("/",cookie=cookie)[1])
+            clock.return_value += 29 * day
+            self.assertNotIn("Set-Cookie",call("/trending/status",cookie=cookie)[1])
+            status, headers, page = call("/",cookie=cookie)
+            self.assertEqual(status,200)
+            self.assertIn(cookie+";",headers["Set-Cookie"])
+            self.assertIn("Max-Age=2592000",headers["Set-Cookie"])
+            csrf = re.search(rb'name="csrf" value="([a-f0-9]+)"',page)[1].decode()
+            clock.return_value += 29 * day
+            with patch("app.SECRET",os.urandom(48)):
+                self.assertEqual(call("/",cookie=cookie)[0],200)
+                clock.return_value += day
+                _, headers, _ = call("/logout","POST",urlencode({"csrf":csrf}).encode(),
+                                     "application/x-www-form-urlencoded",cookie)
+                self.assertIn("Max-Age=0",headers["Set-Cookie"])
+            self.assertEqual(call("/",cookie=cookie)[1]["Location"],"/login")
+
+    def test_remembered_device_has_a_final_expiry(self):
+        start = int(time.time())
+        day = 86400
+        data = urlencode(dict(username="owner",password="test-only-password",remember=1)).encode()
+        with patch("app.time.time",return_value=start) as clock:
+            _, headers, _ = call("/login","POST",data,"application/x-www-form-urlencoded")
+            cookie = headers["Set-Cookie"].split(";")[0]
+            for elapsed in range(29,180,29):
+                clock.return_value = start + elapsed * day
+                status, headers, _ = call("/",cookie=cookie)
+                self.assertEqual(status,200)
+            self.assertIn(f"Max-Age={6*day}",headers["Set-Cookie"])
+            clock.return_value = start + 180 * day
+            self.assertEqual(call("/",cookie=cookie)[1]["Location"],"/login")
+
+    def test_password_change_revokes_only_that_accounts_sessions(self):
+        reader,_ = self.login("reader")
+        data = urlencode(dict(username="owner",password="test-only-password",remember=1)).encode()
+        status, headers, _ = call("/login","POST",data,"application/x-www-form-urlencoded",
+                                  HTTP_X_DEVARCHIVE_USER="1")
+        self.assertEqual(status,200)
+        self.assertIn("Max-Age=2592000",headers["Set-Cookie"])
+        other = headers["Set-Cookie"].split(";")[0]
+        with database() as con:
+            con.execute("UPDATE users SET password=? WHERE id=1",(password_hash("changed-password"),))
+        for cookie in (self.owner,other):
+            self.assertEqual(call("/",cookie=cookie)[1]["Location"],"/login")
+        self.assertEqual(call("/",cookie=reader)[0],200)
 
     def test_android_app_download(self):
         url = "/android/DevArchive.apk"
@@ -472,7 +548,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('data-type="html"',page)
         self.assertIn('aria-pressed="true"',page)
         self.assertIn('href="/archive/editor?version=1"',page)
-        self.assertIn('class="new-window" href="/documents/1?version=1"', page)
+        self.assertIn('class="new-window" href="/documents/1?version=1&amp;standalone=1"', page)
         self.assertIn('id="density"',page)
         self.assertIn("Report.html",call("/?q=01",cookie=self.owner)[2].decode())
         result = self.archive_post("/favorite",document=1,remove="1",inline=1)
@@ -492,7 +568,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn('id="drawer"',pane)
         code = call("/documents/2?pane=1",cookie=self.owner)[2].decode()
         self.assertIn("&lt;script&gt;bad()",code)
-        self.assertIn('class="new-window" href="/documents/2?version=2"', code)
+        self.assertIn('class="new-window" href="/documents/2?version=2&amp;standalone=1"', code)
         self.assertNotIn("<iframe",code)
         self.assertEqual(call(url+"&version=2",cookie=self.owner)[0],404)
 
@@ -502,12 +578,27 @@ class WorkspaceTests(unittest.TestCase):
         for suffix in ("","&pane=1"):
             page = call("/documents/1?version=1"+suffix,cookie=self.owner)[2].decode()
             self.assertIn('href="/documents/1?version=1" aria-current="true"',page)
-            self.assertEqual(page.count('class="new-window" href="/documents/1?version=1"'), 1)
+            self.assertEqual(page.count('class="new-window" href="/documents/1?version=1&amp;standalone=1"'), 1)
             self.assertIn('target="_blank" rel="noopener noreferrer"', page)
             self.assertIn('href="/documents/1?version=2"',page)
             self.assertIn('href="/versions/1/file?name=Old.html"',page)
             self.assertIn('6 B',page)
             self.assertNotIn('file?name=New.html',page)
+
+    def test_standalone_document_shows_only_the_selected_body(self):
+        self.browser_upload("Old.html", b"before")
+        self.browser_upload("New.html", b"after", document=1)
+        self.browser_upload("code.py", b"print('<tag>')")
+        url = "/documents/1?version=1&standalone=1"
+        self.assertEqual(call(url, cookie=self.login("reader")[0])[0], 404)
+        page = call(url, cookie=self.owner)[2].decode()
+        self.assertIn('sandbox="allow-scripts"', page)
+        self.assertIn('/Old.html"', page)
+        for control in ('<header', '<aside', '<dialog', 'class="doc-tabs"', 'id="palette"', 'class="new-window"'):
+            self.assertNotIn(control, page)
+        code = call("/documents/2?version=3&standalone=1", cookie=self.owner)[2].decode()
+        self.assertIn('&lt;tag&gt;', code)
+        self.assertNotIn('<iframe', code)
 
     def test_web_handoff_links_latest_files_in_project_only(self):
         self.browser_upload("guide.md", b"# Start")

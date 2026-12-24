@@ -298,6 +298,7 @@ def enrich(day, periods):
 
 
 def collect(now):
+    global revision
     day = now.date().isoformat()
     def read(period):
         return parse_github(fetch("https://github.com/trending?since=" + period))
@@ -308,6 +309,7 @@ def collect(now):
         summary = annotate(con, periods)
         store(con, day, periods, summary, now.strftime("%H:%M"))
         watches = con.execute("SELECT DISTINCT repo FROM trend_watch ORDER BY repo").fetchall()
+    revision += 1  # Publish rankings before slower GitHub requests and translation.
     failed = 0
     for repo, in watches:
         try:
@@ -317,6 +319,7 @@ def collect(now):
     return failed, enrich(day,periods)
 
 
+revision = 0
 running = threading.Lock()
 notice = ""
 
